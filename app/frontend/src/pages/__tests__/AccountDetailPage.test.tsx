@@ -1304,7 +1304,7 @@ describe("AccountDetailPage — artifact preview overlay (shared viewer)", () =>
   });
 });
 
-describe("AccountDetailPage — Select for email prefers the twilio.com address", () => {
+describe("AccountDetailPage — Multi-select emails prefers the twilio.com address", () => {
   beforeEach(() => {
     vi.resetModules();
     localStorage.clear();
@@ -1319,7 +1319,7 @@ describe("AccountDetailPage — Select for email prefers the twilio.com address"
       ),
     );
     await renderPage();
-    fireEvent.click(await screen.findByText("Select for email"));
+    fireEvent.click(await screen.findByText("Multi-select emails"));
     fireEvent.click(await screen.findByTitle("Alice Smith"));
     expect(await screen.findByTestId("email-select-list")).toHaveTextContent("alice@twilio.com");
     expect(screen.getByTestId("email-select-list")).not.toHaveTextContent("segment.com");

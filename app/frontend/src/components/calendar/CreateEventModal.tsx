@@ -13,6 +13,7 @@ import { accountsApi, teamApi } from "../../lib/api";
 import { useActionItemList } from "../../hooks/useActionItemList";
 import type { NewEventDraft, EventCategory, GuestEntry } from "../../types/calendar";
 import type { AccountArtifact } from "../../types/accounts";
+import { ACCOUNT_NOT_RESOLVED_MESSAGE, accountOptionKey, djangoAccountId, type AccountDirectory, type AccountOption } from "../../lib/accountIds";
 import { DEFAULT_CATEGORY_COLORS, EVENT_CATEGORY_META, borderFor, readableTextColor } from "../../lib/eventColors";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -34,7 +35,13 @@ interface Props {
   saving: boolean;
   zoomConnected: boolean;
   /** Ref to the eagerly-loaded accounts list — read at call time, not render time. */
-  allAccountsRef: MutableRefObject<{ id: number; name: string }[]>;
+  allAccountsRef: MutableRefObject<AccountOption[]>;
+  /**
+   * The Django `Account` ids, keyed by Airtable record id and name. The picker mixes AirtableAccount
+   * and Django ids; contacts and artifacts belong to the Django account, so a chosen entry is
+   * resolved through this before any such call. Unresolvable means no call and a visible message.
+   */
+  accountDirectory?: AccountDirectory;
   /** The user's chosen color per event type. Defaults let this component stand alone. */
   categoryColors?: Partial<Record<EventCategory, string>>;
 }
@@ -89,7 +96,7 @@ function fromDatetimeLocal(val: string): string {
 
 // ── Component ────────────────────────────────────────────────────────────────
 
-export default function CreateEventModal({ draft, onChange, onSave, onCancel, saving, zoomConnected, allAccountsRef, categoryColors = DEFAULT_CATEGORY_COLORS }: Props) {
+export default function CreateEventModal({ draft, onChange, onSave, onCancel, saving, zoomConnected, allAccountsRef, accountDirectory, categoryColors = DEFAULT_CATEGORY_COLORS }: Props) {
   const { label: statusLabel } = useStatusLabels();
   const titleRef = useRef<HTMLInputElement>(null);
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -107,7 +114,11 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
   const [saveContactPrompt, setSaveContactPrompt] = useState<{ email: string } | null>(null);
   const [saveContactName, setSaveContactName] = useState("");
   const [saveContactAccountId, setSaveContactAccountId] = useState<number | null>(null);
+  // The select's value: id AND id space, since an airtable and an app account can share a number.
+  const [saveContactAccountKey, setSaveContactAccountKey] = useState<string>("");
   const [savingContact, setSavingContact] = useState(false);
+  const [saveContactNotice, setSaveContactNotice] = useState<string | null>(null);
+  const [artifactNotice, setArtifactNotice] = useState<string | null>(null);
 
   // ── Linked action items state ─────────────────────────────────────────────
   // Open / In Progress action items of the chosen account, offered for linking. The list is the
@@ -155,9 +166,12 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
     setAccountContactEntries([]);
     setAvailableArtifacts([]);
     if (!acct) return;
+    // Contacts and artifacts belong to the Django account, which is not always the picker's id.
+    const djangoId = djangoAccountId(acct, accountDirectory);
+    if (djangoId == null) return;
 
     setLoadingGuests(true);
-    accountsApi.listContacts(acct.id)
+    accountsApi.listContacts(djangoId)
       .then((res) => {
         const contacts = res?.data?.results ?? [];
         setAccountContactEntries(
@@ -170,11 +184,11 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
       .finally(() => setLoadingGuests(false));
 
     // Load artifacts for linking
-    accountsApi.listArtifacts(acct.id).then((res) => {
+    accountsApi.listArtifacts(djangoId).then((res) => {
       setAvailableArtifacts(Array.isArray(res.data) ? res.data.slice(0, 20) : []);
     }).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.selectedAccount?.id]);
+  }, [draft.selectedAccount?.id, draft.selectedAccount?.source, accountDirectory]);
 
   // Merge Twilio team + account contacts → guestSuggestionsAll (dedup by email)
   useEffect(() => {
@@ -229,6 +243,7 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
     // Unknown external email — show save-contact prompt
     setSaveContactName("");
     setSaveContactAccountId(null);
+    setSaveContactAccountKey("");
     setSaveContactPrompt({ email });
     setGuestQuery("");
   };
@@ -271,9 +286,12 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
   const handleCreateArtifact = async () => {
     const acct = draft.selectedAccount;
     if (!acct || !newArtifactName.trim() || !newArtifactUrl.trim()) return;
+    const djangoId = djangoAccountId(acct, accountDirectory);
+    if (djangoId == null) { setArtifactNotice(ACCOUNT_NOT_RESOLVED_MESSAGE); return; }
+    setArtifactNotice(null);
     setSavingArtifact(true);
     try {
-      const res = await accountsApi.addArtifactLink(acct.id, newArtifactName.trim(), newArtifactUrl.trim());
+      const res = await accountsApi.addArtifactLink(djangoId, newArtifactName.trim(), newArtifactUrl.trim());
       const created = res.data;
       setAvailableArtifacts((prev) => [...prev, created]);
       onChange((d) => ({ ...d, linkedArtifactIds: [...d.linkedArtifactIds, created.id] }));
@@ -512,7 +530,7 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
                   {draft.accountResults.length > 0 && (
                     <ul className="absolute z-10 left-0 right-0 mt-1 bg-white border border-gray-200 rounded-xl shadow-lg overflow-y-auto max-h-40">
                       {draft.accountResults.map((a) => (
-                        <li key={a.id}>
+                        <li key={accountOptionKey(a)}>
                           <button
                             type="button"
                             className="w-full text-left px-3 py-2 text-sm hover:bg-indigo-50 transition-colors truncate"
@@ -527,6 +545,12 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
                 </>
               )}
             </div>
+            {draft.selectedAccount && accountDirectory && accountDirectory.ids.size > 0
+              && djangoAccountId(draft.selectedAccount, accountDirectory) == null && (
+              <p role="alert" className="text-xs text-amber-700 mt-1">
+                {ACCOUNT_NOT_RESOLVED_MESSAGE} Contacts and artifacts for this account aren&apos;t loaded here.
+              </p>
+            )}
           </div>
 
           {/* Guests (hidden for action-item type) */}
@@ -760,6 +784,7 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
                           onChange={(e) => setNewArtifactUrl(e.target.value)}
                           className="w-full text-xs border border-gray-200 rounded px-2 py-1"
                         />
+                        {artifactNotice && <p role="alert" className="text-xs text-red-600">{artifactNotice}</p>}
                         <div className="flex gap-2">
                           <button
                             type="button"
@@ -939,15 +964,22 @@ export default function CreateEventModal({ draft, onChange, onSave, onCancel, sa
               <div>
                 <label className="block text-xs font-medium text-gray-500 mb-1">Link to account</label>
                 <select
-                  value={saveContactAccountId ?? ""}
-                  onChange={(e) => setSaveContactAccountId(e.target.value ? Number(e.target.value) : null)}
+                  value={saveContactAccountKey}
+                  onChange={(e) => {
+                    const picked = allAccountsRef.current.find((a) => accountOptionKey(a) === e.target.value);
+                    setSaveContactAccountKey(e.target.value);
+                    const resolved = picked ? djangoAccountId(picked, accountDirectory) : null;
+                    setSaveContactAccountId(resolved);
+                    setSaveContactNotice(picked && resolved == null ? ACCOUNT_NOT_RESOLVED_MESSAGE : null);
+                  }}
                   className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400 bg-white"
                 >
                   <option value="">Select an account…</option>
                   {allAccountsRef.current.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
+                    <option key={accountOptionKey(a)} value={accountOptionKey(a)}>{a.name}</option>
                   ))}
                 </select>
+                {saveContactNotice && <p role="alert" className="text-xs text-red-600 mt-1">{saveContactNotice}</p>}
               </div>
             </div>
             <div className="flex flex-col gap-2 mt-2">

@@ -75,8 +75,9 @@ class _FakeAgent:
     constructed: list = []
 
     def __init__(self, *, user, state=None, skill_inventory="", client=None, model=None, tz_name="UTC",
-                 active_workflow=None):
+                 active_workflow=None, session_id=None):
         self.user = user
+        self.session_id = session_id
         self.active_workflow = active_workflow
         self.state = state
         self.skill_inventory = skill_inventory

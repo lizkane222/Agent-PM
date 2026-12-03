@@ -19,6 +19,7 @@ import type {
   TeamMember,
 } from "../../types";
 import { accountsApi, airtableApi, integrationsApi, schedulerApi, teamApi } from "../../lib/api";
+import { airtableAccountPayload } from "../../lib/accountIds";
 import { getAccessToken } from "../../lib/auth";
 import { useCurrentUser } from "../../context/CurrentUserContext";
 import InlineCommentThread from "../comments/InlineCommentThread";
@@ -476,7 +477,7 @@ export default function MeetingDetail({ event, attended = true, onToggleAttendan
         setActionItems((prev) => [...prev, dropped]);
         // Associate the action item with this meeting's account if we have one
         if (accountId && accountName) {
-          await airtableApi.updateActionItemFields(airtableId, { account: accountId, account_name: accountName }).catch(() => {});
+          await airtableApi.updateActionItemFields(airtableId, airtableAccountPayload(accountId, accountName)).catch(() => {});
           window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
         }
       }
@@ -1608,8 +1609,7 @@ function GongActionTooltip({ kind, noteText, eventId, accountName, airtableAccou
     if (kind === "action") {
       const { data } = await airtableApi.createActionItem({
         task: stripped, status: "Open", priority, due_date: due || null,
-        account: airtableAccountId ?? undefined,
-        account_name: accountName ?? undefined,
+        ...airtableAccountPayload(airtableAccountId, accountName),
         assignee_name: assignee?.full_name || currentUser?.display_name || "",
         assignee_airtable_id: assignee ? String(assignee.id) : currentUser?.airtable_collaborator_id || "",
       } as Parameters<typeof airtableApi.createActionItem>[0]);

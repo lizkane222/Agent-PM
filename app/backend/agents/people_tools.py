@@ -35,6 +35,8 @@ from django.utils.dateparse import parse_date
 
 from core.timezones import zone_name
 
+from .tool_policy import ToolPolicyError
+
 logger = logging.getLogger(__name__)
 
 MAX_PEOPLE = 8
@@ -256,6 +258,8 @@ def _invite_sync(user, event_id: int, attendee_names: list[str], approved: bool 
     from scheduler.models import CalendarEvent
     from scheduler.views import CalendarEventViewSet
 
+    from . import rest_bridge
+
     names = [n for n in (attendee_names or []) if (n or "").strip()]
     if not names:
         return {"status": "error", "error": "Name at least one person to invite."}
@@ -280,29 +284,42 @@ def _invite_sync(user, event_id: int, attendee_names: list[str], approved: bool 
     for p in people:
         if p["email"].lower() not in have:
             existing.append({"email": p["email"], "displayName": p["name"]})
-    event.attendees = existing
-    event.save(update_fields=["attendees", "updated_at"])
-
-    # Emailing guests needs the user's explicit approval (voice: the spoken yes). Without it the
-    # attendees are still recorded and Google is still updated, but nobody is emailed. Passed to
-    # the gateway, which also enforces "once only", "AgentPM events only", the global switch
-    # and the hourly budget — so approval is necessary here, never sufficient.
-    approved_at = _dj_timezone.now() if approved else None
 
     # Whether an invitation had already gone out before this call. "Invited" must mean *this*
     # call sent one: reading the flag afterwards alone would report a fresh email on a repeat
     # request when the gate (correctly) sent nothing.
     already_sent_before = bool(event.invite_sent)
 
-    viewset = CalendarEventViewSet()
+    # The guest list is saved by the app's own event endpoint, never the ORM. Emailing guests needs
+    # the user's explicit approval (voice: the spoken yes; chat: a redeemed token), which travels as
+    # `send_invites`: absent means no. The view hands it to the gateway, which also enforces "once
+    # only", "AgentPM events only", the global switch and the hourly budget, so approval is
+    # necessary here, never sufficient. Without approval the attendees are still recorded and Google
+    # is still updated, but nobody is emailed.
+    from integrations.models import GoogleWriteLog
+
+    writes_before = GoogleWriteLog.objects.filter(event_pk=event.pk).count()
+    code, data = rest_bridge.call(
+        user, "PATCH", f"scheduler/events/{event.pk}/",
+        data={"attendees": existing, "send_invites": bool(approved)},
+    )
+    rest_bridge.check(code, data, action="add those people to the event")
+
+    # The edit only reaches Google when it changed something Google owns on a synced event. In every
+    # other case (an event that never reached Google, or a repeat request with nothing new) run the
+    # same gateway write the app uses, so the gate gives its own answer - "already sent", "recurring
+    # instance", "too far ahead" - instead of this tool guessing or going quiet.
+    event.refresh_from_db()
     reached_google = True
+    viewset = CalendarEventViewSet()
     try:
-        if event.google_event_id:
-            viewset._update_in_google(
-                event, approved=approved, approved_at=approved_at, source="voice.invite",
-            )
-        else:
+        if not event.google_event_id:
             reached_google = bool(viewset._push_to_google(event, send_invites=approved))
+        elif GoogleWriteLog.objects.filter(event_pk=event.pk).count() == writes_before:
+            viewset._update_in_google(
+                event, approved=approved, approved_at=_dj_timezone.now() if approved else None,
+                source="voice.invite",
+            )
     except Exception:  # noqa: BLE001 — the local event is authoritative; never leak Google's error
         logger.exception("invite_to_meeting: Google push failed for event %s", event.pk)
         reached_google = False
@@ -364,7 +381,7 @@ def register(mcp_server) -> None:
     if "find_person" in mcp_server.list_tools():
         return
 
-    @mcp_server.tool(group="read", skill_safe=False, schema=FIND_PERSON_SCHEMA)
+    @mcp_server.tool(group="read", data_class="mixed", private_fields=('email',), skill_safe=False, schema=FIND_PERSON_SCHEMA)
     async def find_person(name: str) -> dict:
         """Look up a colleague by name and return their name, email and title. Use this to confirm who someone is before inviting them. If the name could match several people it returns the candidates so you can ask which one."""
         from agents.mcp_server import _current_user
@@ -377,7 +394,7 @@ def register(mcp_server) -> None:
             logger.exception("find_person failed: %s", exc)
             return {"status": "error", "error": "Could not look that person up."}
 
-    @mcp_server.tool(group="read", skill_safe=False, schema=AVAILABILITY_SCHEMA)
+    @mcp_server.tool(group="read", data_class="mixed", private_fields=('busy',), skill_safe=False, schema=AVAILABILITY_SCHEMA)
     async def get_colleague_availability(names: list[str], date_start: str, date_end: str = "") -> dict:
         """See when colleagues are busy and when everyone, including the caller, is free. Returns each colleague's busy blocks (never meeting titles) and the shared free slots within working hours, in the caller's timezone. Use it to find a time before creating a meeting. If a name is ambiguous or unknown it stops and says so instead of guessing."""
         from agents.mcp_server import _current_user
@@ -391,7 +408,7 @@ def register(mcp_server) -> None:
             logger.exception("get_colleague_availability failed: %s", exc)
             return {"status": "error", "error": "Could not check those calendars."}
 
-    @mcp_server.tool(group="communicate", skill_safe=False, schema=INVITE_SCHEMA)
+    @mcp_server.tool(group="communicate", data_class="mixed", private_fields=('email',), skill_safe=False, schema=INVITE_SCHEMA)
     async def invite_to_meeting(event_id: int, attendee_names: list[str]) -> dict:
         """Add colleagues to one of the caller's calendar events and email them a Google Calendar invitation. Create the event first with create_calendar_event and pass its id. If any name is ambiguous or unknown nobody is invited."""
         from agents.mcp_server import _current_approved, _current_user
@@ -402,6 +419,8 @@ def register(mcp_server) -> None:
         approved = _current_approved.get()
         try:
             return await sync_to_async(_invite_sync, thread_sensitive=True)(user, event_id, attendee_names, approved)
+        except ToolPolicyError:
+            raise  # the endpoint's own refusal, already worded for the user
         except Exception as exc:  # noqa: BLE001
             logger.exception("invite_to_meeting failed: %s", exc)
             return {"status": "error", "error": "Could not send those invitations."}

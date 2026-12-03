@@ -360,10 +360,17 @@
   box-sizing: border-box;
 }
 
+:root {
+  /* UI SCALE — the one knob for overall size. 0.8 looks like browser zoom 80%,
+     1 is the original size, 1.1 is 10% bigger. Everything sized in rem (all of
+     Tailwind's text, spacing, widths) follows it. Fixed-px values do not. */
+  --ui-scale: 0.7;
+}
+
 html {
-  /* Fluid base: shrinks from 16px → 12px as viewport narrows (1450px → 1080px).
-     All rem-based Tailwind text-* classes scale with this before wrapping. */
-  font-size: clamp(12px, 1.1vw, 16px);
+  /* Fluid base: shrinks from 16px → 12px as viewport narrows (1450px → 1080px),
+     then multiplied by --ui-scale. All rem-based Tailwind classes scale with this. */
+  font-size: calc(clamp(12px, 1.1vw, 16px) * var(--ui-scale));
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }

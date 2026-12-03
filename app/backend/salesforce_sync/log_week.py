@@ -17,6 +17,10 @@ whatever the account link would have inferred:
     1. explicitly marked did-not-attend        -> skipped, reported
     2. LogTimeDayAssignment for that user+date -> that project  (manual; account-linked
        events only, and in a scoped run only projects on that account)
+    2b. the account-page project the event is filed under (auto): `CalendarEvent.project`,
+       else the project/goal whose `meeting_ids` holds the event's meeting id (a goal rolls up
+       to its parent project). Only a project of the event's own account that carries a
+       Cloud Coach id; anything else falls through to 3.
     3. event.account -> AccountProject.sf_project_id            (auto)
     4. event.account -> SalesforceProject the user holds a role on (auto, by name)
     5. no account at all                       -> skipped, reported
@@ -247,6 +251,30 @@ def _project_for_account(account, role_project_ids: set[str]) -> tuple[str, str]
     return "", ""
 
 
+def _filed_project(candidates, event, acct) -> tuple[str, str]:
+    """
+    `(sf_project_id, name)` of the account-page project `event` is already filed under, or
+    `("", "")`. `candidates` are the projects the user can see, loaded once per plan.
+
+    Looks at `CalendarEvent.project` first (set when the block was scheduled), then at which
+    project or goal holds the event's meeting id (`agentpm_airtable_id` is the Airtable id
+    `meeting_ids` stores). A goal resolves to its parent project. The project must belong to
+    the event's own account and carry a Cloud Coach id: this is the same deliberate signal
+    as an explicit `sf_project_id`, so no role check applies, but a project of another
+    account is never used.
+    """
+    from accounts.project_links import resolve_record_project, top_level_project
+
+    project = None
+    if event.project_id:
+        project = top_level_project(candidates, next((p for p in candidates if p.pk == event.project_id), None))
+    if project is None:
+        project = resolve_record_project(candidates, event.agentpm_airtable_id)
+    if project is None or project.account_id != acct.pk or not project.sf_project_id:
+        return "", ""
+    return project.sf_project_id, project.name
+
+
 def _already_logged_keys(user, week_start: date, week_end: date) -> set[tuple[str, date]]:
     from .models import SalesforceTimeEntry
 
@@ -334,6 +362,8 @@ def plan_week(
     scope = (account_name or "").strip()
     manual = _manual_assignments(user, week_start, week_end)
     role_project_ids = _my_role_project_sf_ids(user)
+    from accounts.project_links import visible_projects
+    visible = list(visible_projects(user))
 
     # (date, project_sf_id) -> [name, minutes, titles]
     buckets: dict[tuple[date, str], dict] = {}
@@ -383,7 +413,9 @@ def plan_week(
             # the wrong project, so defer to whatever `entries` the panel sent.
             project_sf_id, project_name, source = "", "", "manual"
         elif acct:
-            project_sf_id, project_name = _project_for_account(acct, role_project_ids)
+            project_sf_id, project_name = _filed_project(visible, event, acct)
+            if not project_sf_id:
+                project_sf_id, project_name = _project_for_account(acct, role_project_ids)
             source = "auto"
         else:
             project_sf_id, project_name, source = "", "", "auto"

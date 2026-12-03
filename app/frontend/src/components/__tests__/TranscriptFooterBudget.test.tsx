@@ -13,6 +13,7 @@ vi.mock("@twilio/voice-sdk", () => ({ Device: class {}, Call: class {} }));
 vi.mock("../VoiceButton", () => ({ default: () => null }));
 
 import TranscriptFooter from "../TranscriptFooter";
+import { storeTokens } from "../../lib/auth";
 
 const SEND = "/api/v1/agents/sessions/send/";
 
@@ -27,7 +28,7 @@ async function sendMessage(text: string) {
 
 describe("TranscriptFooter — daily token budget", () => {
   beforeEach(() => {
-    localStorage.setItem("agentpm_access", "jwt-abc");
+    storeTokens({ access: "jwt-abc" });
     // jsdom doesn't implement scrollIntoView; the transcript calls it when it expands.
     Element.prototype.scrollIntoView = vi.fn();
   });

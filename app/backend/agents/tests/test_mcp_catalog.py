@@ -46,6 +46,11 @@ EXPECTED_SKILL_SAFE = {
     "list_working_sessions", "create_working_session", "rename_working_session",
     "get_page_notes", "set_page_notes",
     "list_team_members",
+    # agents/data_tools.py: server-side retrieval/shaping of customer and people data. They return
+    # handles, never values, so a saved skill may use them. send_private_result_to_claude and
+    # read_private_result_aloud are deliberately NOT here.
+    "list_account_people", "query_account_records", "transform_private_result",
+    "describe_private_result", "export_private_result",
 }
 
 
@@ -140,6 +145,9 @@ class RegistrationTests(SimpleTestCase):
         async def thing() -> None:
             """Doc."""
 
-        self.assertEqual(server._meta["thing"], {"group": "other", "skill_safe": False})
+        self.assertEqual(
+            server._meta["thing"],
+            # data_class is None until declared; test_data_classification.py fails the build for a real tool that leaves it so.
+            {"group": "other", "skill_safe": False, "data_class": None, "private_fields": ()})
         self.assertEqual(server.skill_safe_tools(), [])
         self.assertEqual(server.grouped_catalog(), {"other": [("thing", "Doc.")]})

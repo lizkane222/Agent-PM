@@ -27,6 +27,23 @@ if not DEBUG and (len(SECRET_KEY) < 32 or SECRET_KEY.lower().startswith(("django
 if DEBUG:
     os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
+
+# The ONE externally visible origin (scheme://host, no path), e.g. "https://dxxxx.cloudfront.net".
+# Behind CloudFront + nginx the request reaches Django as http, so request.build_absolute_uri() is
+# wrong for anything an outside party sees or signs: Twilio signature validation, the voice
+# WebSocket URL, OAuth redirect URIs, file URLs. Blank (default) keeps today's behaviour, which is
+# derived from the request. See core/public_url.py.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+if PUBLIC_BASE_URL:
+    from urllib.parse import urlparse as _pb_parse
+    _pb = _pb_parse(PUBLIC_BASE_URL)
+    if _pb.scheme not in ("http", "https") or not _pb.netloc or _pb.path or _pb.query or _pb.params:
+        raise RuntimeError("PUBLIC_BASE_URL must be an origin such as https://app.example.com (scheme and host only).")
+    if _pb.scheme != "https" and not DEBUG:
+        import logging as _pb_logging
+        _pb_logging.getLogger(__name__).warning(
+            "PUBLIC_BASE_URL is not https; Twilio signatures and OAuth redirects will use http."
+        )
 # Origins allowed to submit unsafe requests with a CSRF cookie (needed once served over HTTPS).
 CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if o.strip()]
 
@@ -121,11 +138,56 @@ TEMPLATES = [
 # ── ASGI / Channels ───────────────────────────────────────────────────────────
 ASGI_APPLICATION = "core.asgi.application"
 
+# Redis (channel layer, Celery broker and result backend). In production (DEBUG off) it fails
+# closed: REDIS_URL must be rediss:// (TLS) and carry a password, e.g. ElastiCache with in-transit
+# encryption + AUTH token. REDIS_PASSWORD supplies the password when the URL has none.
+# REDIS_ALLOW_INSECURE=True is the explicit opt-out (logged as a WARNING, never the URL).
+def _resolve_redis_url():
+    import logging as _rl
+    from urllib.parse import quote as _q, urlparse as _up
+    url = os.getenv("REDIS_URL", "redis://localhost:6379/0" if DEBUG else "").strip()
+    password = os.getenv("REDIS_PASSWORD", "")
+    if url and password:
+        u = _up(url)
+        if u.scheme in ("redis", "rediss") and not u.password and u.hostname:
+            host = u.hostname if ":" not in u.hostname else f"[{u.hostname}]"
+            port = f":{u.port}" if u.port else ""
+            user = _q(u.username, safe="") if u.username else ""
+            url = u._replace(netloc=f"{user}:{_q(password, safe='')}@{host}{port}").geturl()
+    if not DEBUG:
+        parsed = _up(url) if url else None
+        problems = []
+        if not url:
+            problems.append("REDIS_URL is not set")
+        elif parsed.scheme != "rediss":
+            problems.append("REDIS_URL must use rediss:// (TLS)")
+        if url and not parsed.password:
+            problems.append("REDIS_URL needs a password (or set REDIS_PASSWORD)")
+        if problems:
+            if _env_flag_early("REDIS_ALLOW_INSECURE"):
+                _rl.getLogger(__name__).warning(
+                    "REDIS_ALLOW_INSECURE is on: %s. Redis traffic is not protected.", "; ".join(problems))
+                url = url or "redis://localhost:6379/0"
+            else:
+                raise RuntimeError(
+                    "Insecure Redis configuration: " + "; ".join(problems)
+                    + ". Set REDIS_ALLOW_INSECURE=True only for a private network you trust."
+                )
+    return url
+
+
+def _env_flag_early(name):
+    return os.getenv(name, "").strip().lower() in ("on", "true", "1", "yes")
+
+
+REDIS_URL = _resolve_redis_url()
+_REDIS_TLS = REDIS_URL.startswith("rediss://")
+
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [os.getenv("REDIS_URL", "redis://localhost:6379/0")],
+            "hosts": [{"address": REDIS_URL, "ssl_cert_reqs": "required"} if _REDIS_TLS else REDIS_URL],
         },
     },
 }
@@ -138,14 +200,17 @@ _database_url = os.getenv("DATABASE_URL")
 if _database_url:
     import urllib.parse as _urlparse
     _p = _urlparse.urlparse(_database_url)
+    # Credentials may be percent-encoded (a password containing @ : / # must be); query
+    # parameters such as ?sslmode=require become libpq OPTIONS.
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
-            "NAME": _p.path.lstrip("/"),
-            "USER": _p.username or "",
-            "PASSWORD": _p.password or "",
+            "NAME": _urlparse.unquote(_p.path.lstrip("/")),
+            "USER": _urlparse.unquote(_p.username or ""),
+            "PASSWORD": _urlparse.unquote(_p.password or ""),
             "HOST": _p.hostname or "localhost",
             "PORT": str(_p.port or 5432),
+            "OPTIONS": {k: v[-1] for k, v in _urlparse.parse_qs(_p.query).items()},
         }
     }
 else:
@@ -231,6 +296,8 @@ REST_FRAMEWORK = {
         "agent_stream": "30/min",
         "sync_token": "10/min",
         "slack_dm": "30/hour",
+        # Provider callbacks (Twilio, Slack, Google push): own bucket so they are not starved by "anon".
+        "webhook": os.getenv("WEBHOOK_THROTTLE_RATE", "300/min"),
     },
 }
 
@@ -294,8 +361,8 @@ CORS_ALLOW_CREDENTIALS = True
 SEGMENT_BACKEND_WRITE_KEY = os.getenv("SEGMENT_BACKEND_WRITE_KEY", "")
 
 # ── Celery ────────────────────────────────────────────────────────────────────
-CELERY_BROKER_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+CELERY_BROKER_URL = REDIS_URL
+CELERY_RESULT_BACKEND = REDIS_URL
 # A rediss:// URL must verify the server certificate (the default is none, i.e. MITM-able).
 if CELERY_BROKER_URL.startswith("rediss://"):
     import ssl as _ssl
@@ -333,6 +400,10 @@ CELERY_BEAT_SCHEDULE = {
     # Documented as "run every 6 days" but never scheduled, so Gmail push watches simply
     # expired after 7 days. Daily, because the task only re-arms watches expiring within
     # 24 hours — a 6-day period would miss any that expire in between. Idempotent.
+    "purge-private-results-daily": {
+        "task": "agents.purge_private_results",
+        "schedule": 86400,
+    },
     "renew-gmail-watches-daily": {
         "task": "integrations.tasks.renew_gmail_watches",
         "schedule": 86400,
@@ -449,6 +520,17 @@ AGENT_TOOL_MAX_CONCURRENCY = int(os.getenv("AGENT_TOOL_MAX_CONCURRENCY", "8"))
 # Hard-won tool timeouts: the meeting-notes scan reads Gmail and may summarise several
 # recaps, so it needs far more than a single record lookup.
 AGENT_TOOL_TIMEOUTS = {"get_meeting_notes_from_email": 120, "log_time_week": 60}
+
+# ── Private results: customer and people data kept out of Claude (agents/private_results.py) ──
+PRIVATE_RESULT_TTL_DAYS = int(os.getenv("PRIVATE_RESULT_TTL_DAYS", "7"))
+PRIVATE_RESULT_MAX_ROWS = 5000            # rows kept per result; more are dropped and flagged `truncated`
+PRIVATE_RESULT_MAX_BYTES = 2_000_000      # serialized size cap per result
+PRIVATE_RESULT_INLINE_ROWS = 500          # rows carried in the chat stream frame / listing; more are fetched
+# What ONE approved `send_private_result_to_claude` may hand the model.
+PRIVATE_SEND_MAX_ROWS = 200
+PRIVATE_SEND_MAX_CHARS = 60_000
+# `read_private_result_aloud` (voice): spoken by the server, never by Claude.
+PRIVATE_READ_ALOUD_MAX_ROWS = 20
 
 # base_url is passed explicitly rather than left to the SDK's ANTHROPIC_BASE_URL fallback:
 # Claude Code's managed settings export that variable, so a bare client would silently
@@ -750,6 +832,13 @@ if not DEBUG:
     # Load-balancer health checks speak plain HTTP; never redirect them.
     SECURE_REDIRECT_EXEMPT = [r"^health/?$", r"^api/v1/health/?$"]
 
+# ── JWT refresh-token cookie (see core/auth_cookie.py) ────────────────────────
+# The refresh token lives in an HttpOnly cookie; the access token only in browser memory.
+AUTH_REFRESH_COOKIE_NAME = "agentpm_refresh"
+AUTH_REFRESH_COOKIE_PATH = "/api/v1/auth/"
+# Same switch as the session/CSRF cookies: Secure whenever DEBUG is off unless DJANGO_COOKIE_SECURE=False.
+AUTH_REFRESH_COOKIE_SECURE = (not DEBUG) and _env_flag("DJANGO_COOKIE_SECURE", True)
+
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
@@ -757,3 +846,14 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
 X_FRAME_OPTIONS = "DENY"
 
+
+# ── Redirect URIs behind a proxy ──────────────────────────────────────────────
+# Every *_REDIRECT_URI that was not set explicitly and still points at localhost follows
+# PUBLIC_BASE_URL, so one variable makes all OAuth callbacks public. An explicit env wins.
+if PUBLIC_BASE_URL:
+    from urllib.parse import urlparse as _ru_parse
+    for _name in [n for n in list(globals()) if n.endswith("_REDIRECT_URI")]:
+        _val = globals()[_name]
+        if isinstance(_val, str) and not os.getenv(_name) and _ru_parse(_val).hostname in ("localhost", "127.0.0.1"):
+            _u = _ru_parse(_val)
+            globals()[_name] = PUBLIC_BASE_URL + _u.path + (f"?{_u.query}" if _u.query else "")

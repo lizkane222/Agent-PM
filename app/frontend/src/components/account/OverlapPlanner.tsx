@@ -48,10 +48,13 @@ export default function OverlapPlanner({
   people,
   viewerZone: viewerZoneProp,
   now: nowProp,
+  selectTimes = false,
 }: {
   people: PlannerPerson[];
   viewerZone?: string;
   now?: Date;
+  /** Multi-select mode: the free-time pills toggle on and off, and the selected ones can be copied. */
+  selectTimes?: boolean;
 }) {
   const viewerZone = viewerZoneProp && isValidZone(viewerZoneProp) ? viewerZoneProp : browserZone();
   const [tick, setTick] = useState(0);
@@ -63,8 +66,11 @@ export default function OverlapPlanner({
   }, [nowProp]);
 
   const [dateISO, setDateISO] = useState(() => todayISO(viewerZone, now));
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"" | "slot" | "all" | "picked">("");
+  const [pickedStarts, setPickedStarts] = useState<Set<number>>(new Set());
   const [excludeBusy, setExcludeBusy] = useState(false);
+  // Picking from free slots needs the free slots, which need busy times.
+  useEffect(() => { if (selectTimes) setExcludeBusy(true); else setPickedStarts(new Set()); }, [selectTimes]);
   const [dragging, setDragging] = useState(false);
   const isLarge = useIsLarge();
 
@@ -175,6 +181,13 @@ export default function OverlapPlanner({
       : `No overlap in 9-5 working hours. Widest shared window within ${overlap.tierLabel} shown.`
     : `No overlap in 9-5 working hours, and none within ${OVERLAP_TIERS[2].label}.`;
 
+  // "All" = every free slot that day when busy times are in; otherwise the one shared window.
+  const freeInOrder = [...free].sort((a, b) => a.startMs - b.startMs);   // morning to evening
+  const allSlots: Interval[] = busyReady && freeInOrder.length > 0 ? freeInOrder : [defaultWindow];
+  const pickedSlots = freeInOrder.filter((f) => pickedStarts.has(f.startMs));
+  const copyAndFlag = (text: string, which: "slot" | "all" | "picked") => {
+    void copyText(text).then(() => { setCopied(which); window.setTimeout(() => setCopied(""), 1500); });
+  };
   const summary = rows.map((r) => `${rowLabel(r)}: ${formatWindowInZone(win.startMs, win.endMs, r.zone)}`);
   const left = LABEL_W + px(win.startMs);
   const width = Math.max(px(win.endMs) - px(win.startMs), 6);
@@ -187,14 +200,25 @@ export default function OverlapPlanner({
       <p data-testid="planner-summary" className="text-[11px] text-[var(--twilio-navy)]">
         {summary.map((s, i) => (<span key={i}>{i > 0 && <span className="text-[var(--twilio-gray-60)]"> · </span>}{s}</span>))}
       </p>
-      <div className="mt-1 flex items-center gap-3">
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={() => {
-            void copyText(buildCopyText(rows, win)).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500); });
-          }}
-          className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
-        >{copied ? "Copied" : "Copy Times"}</button>
+          onClick={() => copyAndFlag(buildCopyText(rows, win), "slot")}
+          className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50 disabled:opacity-40 disabled:hover:bg-white"
+        >{copied === "slot" ? "Copied" : "Copy Timeslot"}</button>
+        <button
+          type="button"
+          onClick={() => copyAndFlag(buildCopyText(rows, allSlots), "all")}
+          className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50 disabled:opacity-40 disabled:hover:bg-white"
+        >{copied === "all" ? "Copied" : "Copy All Timeslots"}</button>
+        {selectTimes && (
+          <button
+            type="button"
+            disabled={pickedSlots.length === 0}
+            onClick={() => copyAndFlag(buildCopyText(rows, pickedSlots), "picked")}
+            className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50 disabled:opacity-40 disabled:hover:bg-white"
+          >{copied === "picked" ? "Copied" : `Copy Selected Times (${pickedSlots.length})`}</button>
+        )}
         <span className="text-[10px] text-[var(--twilio-gray-60)]">For pasting into an email yourself. Nothing is sent.</span>
       </div>
       </div>
@@ -360,13 +384,18 @@ export default function OverlapPlanner({
       )}
       {busyReady && free.length > 0 && (
         <div data-testid="planner-free-windows" className="mt-1 flex flex-wrap items-center gap-1">
-          {free.slice(0, 8).map((f) => (
+          {[...free.slice(0, 8)].sort((a, b) => a.startMs - b.startMs).map((f) => (
             <button
               key={f.startMs}
               type="button"
-              onClick={() => setWin(f)}
-              className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
-            >{`Free: ${formatWindowInZone(f.startMs, f.endMs, viewerZone)} ${zoneAbbreviation(viewerZone, f.startMs)}`}</button>
+              onClick={() => {
+                if (!selectTimes) { setWin(f); return; }
+                setPickedStarts((prev) => { const n = new Set(prev); if (n.has(f.startMs)) n.delete(f.startMs); else n.add(f.startMs); return n; });
+                setWin(f);
+              }}
+              aria-pressed={selectTimes ? pickedStarts.has(f.startMs) : undefined}
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${selectTimes && pickedStarts.has(f.startMs) ? "border-emerald-600 bg-emerald-600 text-white" : "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"}`}
+            >{`${selectTimes && pickedStarts.has(f.startMs) ? "✓ " : ""}Free: ${formatWindowInZone(f.startMs, f.endMs, viewerZone)} ${zoneAbbreviation(viewerZone, f.startMs)}`}</button>
           ))}
         </div>
       )}

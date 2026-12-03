@@ -15,7 +15,8 @@ import { BulletList, OrderedList, ListItem, TaskList, TaskItem } from "@tiptap/e
 // only existed as a stray folder in node_modules, so the build worked locally but
 // any clean `npm ci` would have failed on it.
 import { Placeholder } from "@tiptap/extensions";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { teamApi, searchApi, agentSkillsApi, type SearchResult } from "../../lib/api";
 import { plainToHtml } from "../../lib/noteHelpers";
 import type { TeamMember, CommentReference, KeywordTemplate } from "../../types";
@@ -116,26 +117,69 @@ function MentionDropdown({
   placement: "above" | "below";
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  // The list is drawn in a portal on <body>, position:fixed, above everything: inside a modal or a
+  // side panel an absolutely positioned list was clipped by that panel's overflow and stacking
+  // context, and could never be wider than it. It is placed from the editor's rect and fitted to the
+  // window: flip to the side with room, shorten when neither side has enough, slide left at the edge.
+  const [fit, setFit] = useState<{ side: "above" | "below"; listMax: number | null; left: number | null; edge: number | null }>({ side: placement, listMax: null, left: null, edge: null });
+  const place = useCallback(() => {
+    const el = rootRef.current;
+    const list = listRef.current;
+    const anchor = anchorRef.current?.parentElement;
+    if (!el || !list || !anchor) return;
+    const a = anchor.getBoundingClientRect();
+    if (a.width === 0 && a.height === 0) return;           // no layout (tests): nothing to fit
+    const MARGIN = 8, LIST_MAX = 176;
+    const listNatural = Math.min(list.scrollHeight, LIST_MAX);
+    const chrome = el.offsetHeight - list.offsetHeight;
+    const total = chrome + listNatural + 4;
+    const above = a.top - MARGIN, below = window.innerHeight - a.bottom - MARGIN;
+    const room = (side: "above" | "below") => (side === "above" ? above : below);
+    let side = placement;
+    if (total > room(side) && total <= room(side === "above" ? "below" : "above")) side = side === "above" ? "below" : "above";
+    let listMax: number | null = null;
+    if (total > room(side)) {
+      const other = side === "above" ? "below" : "above";
+      if (room(other) > room(side)) side = other;
+      listMax = Math.max(60, room(side) - chrome - 4);
+    }
+    const left = Math.max(MARGIN, Math.min(a.left, window.innerWidth - MARGIN - el.offsetWidth));
+    const edge = side === "above" ? window.innerHeight - a.top + 4 : a.bottom + 4;
+    setFit((f) => (f.side === side && f.listMax === listMax && f.left === left && f.edge === edge ? f : { side, listMax, left, edge }));
+  }, [placement]);
+  useLayoutEffect(() => { place(); }, [place, items, statusNode, multiHeader]);
+  useEffect(() => {
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);          // any scrolling ancestor moves the editor
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [place]);
   useEffect(() => {
     const el = listRef.current?.querySelector(`[data-idx="${activeIdx}"]`);
     // Optional call: scrollIntoView is absent in jsdom, and keeping the arrow
     // keys working matters more than the scroll.
     el?.scrollIntoView?.({ block: "nearest" });
   }, [activeIdx]);
-  if (!items.length && !multiHeader && !statusNode) return null;
+  const show = items.length > 0 || !!multiHeader || !!statusNode;
   return (
+    <>
+    <span ref={anchorRef} aria-hidden className="absolute inset-0 pointer-events-none" />
+    {show && createPortal(
     <div
+      ref={rootRef}
       data-mention-dropdown
-      data-placement={placement}
-      // z-[100] rather than z-50: this editor is mounted inside modals and side
-      // panels that establish their own stacking contexts at z-50.
-      className={`absolute left-0 z-[100] bg-white border border-gray-200 rounded-lg shadow-xl min-w-[220px] ${
-        placement === "above" ? "bottom-full mb-1" : "top-full mt-1"
-      }`}
+      data-placement={fit.side}
+      style={{
+        position: "fixed", zIndex: 2147483000,
+        left: fit.left ?? undefined,
+        ...(fit.side === "above" ? { bottom: fit.edge ?? undefined } : { top: fit.edge ?? undefined }),
+      }}
+      className="bg-white border border-gray-200 rounded-lg shadow-xl w-max min-w-[260px] max-w-[min(560px,calc(100vw-16px))]"
     >
       {multiHeader}
       {statusNode}
-      <div ref={listRef} className="max-h-44 overflow-y-auto">
+      <div ref={listRef} className="max-h-44 overflow-y-auto" style={fit.listMax ? { maxHeight: fit.listMax } : undefined}>
         {items.map((item, i) => {
           const selected = selectedIds?.has(String(item.id));
           return (
@@ -160,12 +204,19 @@ function MentionDropdown({
                 </span>
               )}
               <span className="truncate">{item.label}</span>
+              {item.kind === "ref" && (item.result.account || item.result.type_label) && (
+                <span className="ml-auto pl-2 shrink-0 max-w-[45%] truncate text-xs text-gray-400" data-testid="mention-ref-account">
+                  {[item.result.type_label, item.result.account].filter(Boolean).join(" · ")}
+                </span>
+              )}
               {item.kind === "keyword" && <span className="truncate text-xs text-gray-400">{item.detail}</span>}
             </button>
           );
         })}
       </div>
-    </div>
+    </div>,
+    document.body)}
+    </>
   );
 }
 

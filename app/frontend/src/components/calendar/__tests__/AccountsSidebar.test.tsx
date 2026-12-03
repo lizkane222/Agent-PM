@@ -177,4 +177,30 @@ describe("AccountsSidebar", () => {
       });
     });
   });
+
+  describe("filing a dragged action item (the two account id spaces)", () => {
+    async function dropItemOn(name: string) {
+      const bodies: Record<string, unknown>[] = [];
+      server.use(
+        http.patch("/api/v1/airtable/action-items/:id/fields/", async ({ request }) => {
+          bodies.push((await request.json()) as Record<string, unknown>);
+          return HttpResponse.json({});
+        }),
+      );
+      render(<AccountsSidebar {...baseProps} />);
+      await waitFor(() => screen.getByText(name));
+      (window as unknown as Record<string, string>).calendarDragActionItemId = "recITEM1";
+      fireEvent.drop(screen.getByText(name).closest("[draggable]")!);
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      return bodies[0];
+    }
+
+    it("an app-only account (the Admin workspace, a Django id) sends its NAME and no id", async () => {
+      expect(await dropItemOn("My Company")).toEqual({ account: null, account_name: "My Company" });
+    });
+
+    it("an Airtable account sends its id together with its name", async () => {
+      expect(await dropItemOn("Acme Corp")).toEqual({ account: mockAirtableAccount.id, account_name: "Acme Corp" });
+    });
+  });
 });

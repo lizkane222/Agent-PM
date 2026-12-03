@@ -328,6 +328,16 @@ describe("ActionItemModal attachments", () => {
     await waitFor(() => expect(screen.getByText("dragged.pdf")).toBeInTheDocument());
   });
 
+  it("opens at its final size and keeps it while attachments and steps load (no small-then-grown flash)", async () => {
+    renderModal();
+    const panel = screen.getByTestId("action-item-modal-panel");
+    const before = panel.style.height;
+    expect(before).toBe("calc(100vh - 48px)");   // set on the very first render
+    await waitFor(() => expect(screen.getByDisplayValue("Fix billing issue")).toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(panel.style.height).toBe(before);
+  });
+
   it("shows a drop overlay while a file is dragged over, and clears it on drop", async () => {
     renderModal();
     await waitFor(() => expect(screen.getByDisplayValue("Fix billing issue")).toBeInTheDocument());

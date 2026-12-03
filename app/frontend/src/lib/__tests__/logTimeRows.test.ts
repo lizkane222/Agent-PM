@@ -68,6 +68,11 @@ describe("itemBelongsToAccount", () => {
     expect(itemBelongsToAccount({ account_name: "Acme" }, "Admin")).toBe(false);
     expect(itemBelongsToAccount({ account_name: null }, "Acme")).toBe(false);
   });
+  it("an item with no account follows the account its calendar block is linked to", () => {
+    expect(itemBelongsToAccount({ account_name: null }, "RDC (Move Inc)", "RDC (Move Inc)")).toBe(true);
+    expect(itemBelongsToAccount({ account_name: null }, "Admin", "RDC (Move Inc)")).toBe(false);
+    expect(itemBelongsToAccount({ account_name: "Acme" }, "Acme", "RDC (Move Inc)")).toBe(true);
+  });
 });
 
 describe("trackedSecondsByDay", () => {

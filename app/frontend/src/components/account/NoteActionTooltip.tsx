@@ -1,6 +1,7 @@
 import { useState, useRef } from "react";
 import { useCurrentUser } from "../../context/CurrentUserContext";
 import { airtableApi, schedulerApi } from "../../lib/api";
+import { airtableAccountPayload } from "../../lib/accountIds";
 import type { AirtableActionItem, CommentReference, TeamMember } from "../../types";
 
 import { localDateKey } from "../../lib/timelineDay";
@@ -59,8 +60,7 @@ export function NoteActionTooltip({ kind, noteText, eventId, source, onLinked, a
     if (kind === "action") {
       const { data } = await airtableApi.createActionItem({
         task: stripped, status: "Open", priority, due_date: due || null,
-        account: airtableAccountId ?? undefined,
-        account_name: accountName ?? undefined,
+        ...airtableAccountPayload(airtableAccountId, accountName),
         assignee_name: assignee?.full_name || currentUser?.display_name || "",
         assignee_airtable_id: assignee ? String(assignee.id) : currentUser?.airtable_collaborator_id || "",
         linked_meeting: linkedMeetingId ?? null,

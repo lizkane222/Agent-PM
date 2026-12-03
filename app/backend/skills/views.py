@@ -798,6 +798,23 @@ def _start_console_run(request, skill, surface: str) -> str | None:
         return None
 
 
+def _attach_private_results(result: dict, run_id) -> None:
+    """Tie the private lookups an assembled run made to its Console run. Never raises; keeps ids out of the response."""
+    ids = result.pop("private_result_ids", [])
+    if ids and run_id:
+        try:
+            from agents import private_results
+
+            private_results.attach_run(ids, run_id)
+            from agents.models import StoredPrivateResult
+
+            result["private_results"] = [
+                {"id": str(r.pk), "title": r.title, "row_count": r.row_count, "kind": r.kind}
+                for r in StoredPrivateResult.objects.filter(pk__in=ids).order_by("created_at")]
+        except Exception:
+            logger.exception("Could not attach private results to run %s", run_id)
+
+
 def _stage_run_data(run_id: str, parts: list[dict]) -> bool:
     """Store a run's oversized data for `get_skill_run_data`. False when it could not be saved."""
     from .models import SkillRun
@@ -1106,6 +1123,7 @@ class AgentSkillViewSet(viewsets.ModelViewSet):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         run_id = _start_console_run(request, skill, "chat")
         parts = result.pop("data_parts", [])
+        _attach_private_results(result, run_id)
         staged = None
         if parts:
             if run_id and _stage_run_data(run_id, parts):
@@ -1115,6 +1133,7 @@ class AgentSkillViewSet(viewsets.ModelViewSet):
                 # Nowhere to keep it: paste it all, as before. The chat will say if it is too long.
                 result = assemble_run(skill, request.user, request.data)
                 result.pop("data_parts", None)
+                _attach_private_results(result, run_id)
         return Response({**result, "run_id": run_id, **({"data_staged": staged} if staged else {})})
 
     @action(detail=False, methods=["get", "post"], url_path="resolve-keywords")
@@ -1214,8 +1233,10 @@ class AgentSkillViewSet(viewsets.ModelViewSet):
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         run_id = _start_console_run(request, skill, "voice")
+        _attach_private_results(result, run_id)
         key = create_launch_context(request.user, skill, result, run_id=run_id)
-        return Response({"key": key, "script": result["script"], "warnings": result["warnings"], "run_id": run_id})
+        return Response({"key": key, "script": result["script"], "warnings": result["warnings"], "run_id": run_id,
+                         **({"private_results": result["private_results"]} if result.get("private_results") else {})})
 
 
 class VoiceLaunchView(APIView):

@@ -9,6 +9,7 @@ from django.http import FileResponse, HttpResponse, JsonResponse
 from django.urls import include, path, re_path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from core import google_login
+from core.auth_cookie import CookieTokenRefreshView, LogoutView, set_refresh_cookie
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
@@ -73,6 +74,10 @@ class ThrottledTokenObtainPairView(TokenObtainPairView):
             except Exception:
                 import logging
                 logging.getLogger(__name__).debug("Segment identify on login failed", exc_info=True)
+            try:
+                set_refresh_cookie(response, response.data["refresh"])
+            except Exception:  # noqa: BLE001 — body still carries the token; cookie is additive
+                pass
         return response
 
 
@@ -111,7 +116,8 @@ urlpatterns = [
 
     # JWT auth — token/obtain has a strict login-scoped throttle (5/min per IP)
     path("api/v1/auth/token/", ThrottledTokenObtainPairView.as_view(), name="token-obtain"),
-    path("api/v1/auth/token/refresh/", TokenRefreshView.as_view(), name="token-refresh"),
+    path("api/v1/auth/token/refresh/", CookieTokenRefreshView.as_view(), name="token-refresh"),
+    path("api/v1/auth/logout/", LogoutView.as_view(), name="auth-logout"),
 
     # App routers
     path("api/v1/agents/", include("agents.urls")),

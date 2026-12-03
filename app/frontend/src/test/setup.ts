@@ -1,6 +1,6 @@
 import { profileHandlers } from "./handlers/profile";
 import "@testing-library/jest-dom";
-import { afterEach, beforeAll, afterAll } from "vitest";
+import { afterEach, beforeAll, beforeEach, afterAll } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { server } from "./msw-server";
 import { resetRequestCache } from "../lib/requestCache";
@@ -27,10 +27,13 @@ import { searchHandlers } from "./handlers/search";
 import { layoutsHandlers } from "./handlers/layouts";
 import { skillsHandlers } from "./handlers/skills";
 import { salesforceHandlers } from "./handlers/salesforce";
+import { authHandlers } from "./handlers/auth";
+import { clearTokens } from "../lib/auth";
 
 // These handlers must always be registered. They're added here (not only in
 // msw-server.ts) so the test suite is resilient to editor buffer reverts.
 const extraHandlers = [
+  ...authHandlers,
   ...accountHandlers,
   ...actionItemHandlers,
   ...commentsHandlers,
@@ -70,12 +73,26 @@ if (typeof Range !== "undefined") {
   }
 }
 
+// A signed-in session by default, as the old localStorage tokens effectively were. Without an
+// access token every API call first tries a cookie refresh (an extra request that request-counting
+// tests would see). A test of the signed-out path calls clearTokens() itself.
+function fakeAccessToken(): string {
+  const b64 = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  return `${b64({ alg: "none", typ: "JWT" })}.${b64({ user_id: 1, username: "test", email: "test@example.com", exp })}.sig`;
+}
+beforeEach(() => {
+  (globalThis as { __TEST_ACCESS_TOKEN__?: string }).__TEST_ACCESS_TOKEN__ = fakeAccessToken();
+});
+
 beforeAll(() => {
   server.listen({ onUnhandledRequest: "error" });
   server.use(...extraHandlers);
 });
 afterEach(() => {
   cleanup();
+  // The access token is module-level memory; never let one test's session leak into the next.
+  clearTokens();
   server.resetHandlers();
   server.use(...extraHandlers);
   // apiClient coalesces and briefly caches GETs (lib/requestCache.ts). That cache is

@@ -2,6 +2,7 @@
  * CalendarPage — interactive FullCalendar view connected to the backend events API.
  */
 
+import { dedupeAccountMeetings } from "../lib/accountMeetingOverlay";
 import { CalendarAttendees } from "../components/calendar/CalendarAttendees";
 import { useStatusLabels } from "../hooks/useStatusLabels";
 import FullCalendar from "@fullcalendar/react";
@@ -16,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { schedulerApi, integrationsApi, teamApi, airtableApi, accountsApi, salesforceApi } from "../lib/api";
 import { addLog } from "../lib/appLog";
+import { actionItemAccountPayload, airtableAccountOption, appAccountOption, ACCOUNT_NOT_RESOLVED_MESSAGE, buildAccountDirectory, categorizeAccountPayload, emptyAccountDirectory, type AccountDirectory, type AccountOption, type AccountSource, type DjangoAccountRow } from "../lib/accountIds";
 import { logActionItemUpdate } from "../lib/actionItemLog";
 import { useLogGlow } from "../hooks/useLogGlow";
 import { useCommentContext } from "../components/comments/CommentContext";
@@ -35,8 +37,9 @@ import { findFreeSlots, isCompareEvent, isFreeSlotBand, overlayEvents } from "..
 import { CALENDAR_CHANGED_KEY, cancelLiveTimer, refreshLiveTimers, startLiveTimer } from "../lib/liveTimers";
 import {
   eventSeconds, isLoggableMeeting, itemBelongsToAccount, localDate, localProjectPillId,
-  projectForActionItem, trackedSecondsByDay,
+  trackedSecondsByDay,
 } from "../lib/logTimeRows";
+import { buildProjectIndex, filedProjectForActionItem, filedProjectForEvent } from "../lib/logTimeProjects";
 import DayBar from "../components/calendar/DayBar";
 import MeetingDetail from "../components/calendar/MeetingDetail";
 import AccountsSidebar from "../components/calendar/AccountsSidebar";
@@ -307,7 +310,7 @@ interface EventDetailPanelProps {
   onClose: () => void;
   onCollapse: () => void;
   linkedAccount?: { accountName: string; accountId: number } | null;
-  onDropAccount?: (accountId: number, accountName: string) => void;
+  onDropAccount?: (accountId: number, accountName: string, source?: AccountSource) => void;
   onUnlink?: () => void;
   onRemove?: () => void;
   onDelete?: () => void;
@@ -477,11 +480,14 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
   const [newArtifactName, setNewArtifactName] = useState("");
   const [newArtifactUrl, setNewArtifactUrl] = useState("");
   const [savingArtifact, setSavingArtifact] = useState(false);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
 
   useEffect(() => {
     setAvailableArtifacts([]);
-    if (!linkedAccount) return;
-    accountsApi.listArtifacts(linkedAccount.accountId)
+    // `linkedAccount.accountId` may be an AirtableAccount pk; artifacts belong to the Django account.
+    const djangoId = linkedAccount ? resolveAccountId?.(linkedAccount.accountName) ?? null : null;
+    if (!djangoId) return;
+    accountsApi.listArtifacts(djangoId)
       .then((res) => setAvailableArtifacts(Array.isArray(res.data) ? res.data : []))
       .catch(() => {});
   }, [linkedAccount]);
@@ -495,9 +501,12 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
 
   const handleCreateEventArtifact = async () => {
     if (!linkedAccount || !onUpdateEvent || !newArtifactName.trim() || !newArtifactUrl.trim()) return;
+    const djangoId = resolveAccountId?.(linkedAccount.accountName) ?? null;
+    if (!djangoId) { setArtifactError(ACCOUNT_NOT_RESOLVED_MESSAGE); return; }
+    setArtifactError(null);
     setSavingArtifact(true);
     try {
-      const res = await accountsApi.addArtifactLink(linkedAccount.accountId, newArtifactName.trim(), newArtifactUrl.trim());
+      const res = await accountsApi.addArtifactLink(djangoId, newArtifactName.trim(), newArtifactUrl.trim());
       const created = res.data;
       setAvailableArtifacts((prev) => [...prev, created]);
       await onUpdateEvent({ artifact_ids: [...(event.artifact_ids ?? []), created.id] }).catch(() => {});
@@ -598,9 +607,10 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
         if (accountId) {
           delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
           if (isScheduledActionItem && onUpdateActionItem) {
-            onUpdateActionItem({ account: accountId, account_name: accountName });
+            const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
+            onUpdateActionItem(actionItemAccountPayload({ id: accountId, name: accountName, source: dragSource }));
           } else if (onDropAccount) {
-            onDropAccount(accountId, accountName);
+            onDropAccount(accountId, accountName, (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined);
           }
         }
       }}
@@ -964,6 +974,7 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
                     onChange={(e) => setNewArtifactUrl(e.target.value)}
                     className="w-full text-xs border border-gray-200 rounded px-2 py-1"
                   />
+                  {artifactError && <p role="alert" className="text-xs text-red-600">{artifactError}</p>}
                   <div className="flex gap-2">
                     <button
                       type="button"
@@ -1203,6 +1214,24 @@ function readLoggedDates(): Set<string> {
       if (!raw) continue;
       const dates: string[] = JSON.parse(raw);
       dates.forEach((d) => keys.add(`${d}||${accountName}`));
+    }
+  } catch { /* best effort */ }
+  return keys;
+}
+
+/**
+ * Per-item "logged" keys written by Log Time (`<local day>::e::<event id>` / `<local day>::i::<airtable id>`),
+ * across every account's panel. Keys carry a date and a record id, so accounts cannot collide.
+ */
+function readLoggedItems(): Set<string> {
+  const keys = new Set<string>();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const lsKey = localStorage.key(i);
+      if (!lsKey?.startsWith("logtime::") || !lsKey.endsWith("::loggedItems")) continue;
+      const raw = localStorage.getItem(lsKey);
+      if (!raw) continue;
+      for (const k of JSON.parse(raw) as string[]) keys.add(k);
     }
   } catch { /* best effort */ }
   return keys;
@@ -1838,6 +1867,8 @@ interface LogTimeDayColumnProps {
   onSetDayMarked: (date: string, marked: boolean) => void;
   /** Flip one group's logged state without writing anywhere (used while Salesforce isn't connected). */
   onSetGroupLogged: (groupKey: string, logged: boolean) => void;
+  /** Record (or clear) the individual calendar items / action items of a group, so the grid can mark them. */
+  onSetItemsLogged: (itemKeys: string[], logged: boolean) => void;
   /** Per user. Until it's true there is no Salesforce to write to, so Log is a plain on/off toggle. */
   salesforceConnected: boolean;
 }
@@ -1865,10 +1896,13 @@ function CopyButton({ buildText }: { buildText: () => string }) {
   );
 }
 
+/** Window event: add a calendar item (by CalendarEvent id) to its Log Time day. */
+const ADD_TO_LOG_TIME_EVENT = "logtime-add-calendar-item";
+
 function LogTimeDayColumn({
   date, dayCalEvents, dayItems, itemSeconds, onRemoveRow, projects, assignments,
   timeOverrides, itemAssignments, onOverrideChange, onAddProject, onRemoveProject, onPinItem, onAssignItem, onLogDay, loggedDays,
-  manuallyLogged, onSetDayMarked, onSetGroupLogged, salesforceConnected,
+  manuallyLogged, onSetDayMarked, onSetGroupLogged, onSetItemsLogged, salesforceConnected,
 }: LogTimeDayColumnProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isDragOverProject, setIsDragOverProject] = useState<number | null>(null);
@@ -1886,18 +1920,21 @@ function LogTimeDayColumn({
    * toggles the group's logged mark on and off.
    * The day itself is marked, for the calendar grid, only while every group on it is logged.
    */
-  async function logGroup(groupKey: string, projectSfId: string, minutes: number, description: string) {
+  async function logGroup(groupKey: string, projectSfId: string, minutes: number, description: string, itemKeys: string[]) {
     const groupKeys = hasProjects ? assignments.map((x) => `${date}::${x.project_sf_id}`) : [blankKey];
     const dayDone = (thisLogged: boolean) => groupKeys.every((k) => (k === groupKey ? thisLogged : loggedDays.has(k)));
     if (!salesforceConnected) {
       const next = !loggedDays.has(groupKey);
       onSetGroupLogged(groupKey, next);
+      onSetItemsLogged(itemKeys, next);
       onSetDayMarked(date, next && dayDone(true));
       return;
     }
     setLoggingKey(groupKey);
     try {
       await onLogDay(date, projectSfId, minutes, description);
+      // Every calendar item and action item in this group is now logged, not just the group.
+      onSetItemsLogged(itemKeys, true);
       if (dayDone(true)) onSetDayMarked(date, true);
     } catch {
       // Not marked: the button stays "Log" so it can be retried. Say so, since the
@@ -1950,13 +1987,18 @@ function LogTimeDayColumn({
   }
 
   function handleProjectDrop(e: React.DragEvent, assignmentId: number) {
-    e.preventDefault();
-    e.stopPropagation();
     setIsDragOverProject(null);
     const itemKey = e.dataTransfer.getData("logTimeItemKey");
-    if (itemKey) {
-      onAssignItem(itemKey, assignmentId);
+    if (!itemKey) {
+      // Not an item being moved between this day's projects (a project from the list above,
+      // an action item, a project pill being dragged off): leave the event alone so it reaches
+      // the day column's own drop handler. Swallowing it here made a project dropped on a day
+      // that already had a project block do nothing — it had to hit the empty drop strip.
+      return;
     }
+    e.preventDefault();
+    e.stopPropagation();
+    onAssignItem(itemKey, assignmentId);
   }
 
   function TimeInput({ valueKey, defaultSecs }: { valueKey: string; defaultSecs: number }) {
@@ -2089,6 +2131,7 @@ function LogTimeDayColumn({
         isDragOver ? "border-indigo-400 bg-indigo-50 shadow-md" : "border-gray-200 bg-white",
       ].join(" ")}
       style={{ flex: "1 1 0", minWidth: 0 }}
+      data-logtime-day={date}
       onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
@@ -2120,7 +2163,7 @@ function LogTimeDayColumn({
               </span>
               <CopyButton buildText={buildBlankDescription} />
               <button
-                onClick={() => void logGroup(blankKey, BLANK_SF_ID, blankMins, buildBlankDescription())}
+                onClick={() => void logGroup(blankKey, BLANK_SF_ID, blankMins, buildBlankDescription(), [...dayCalEvents.map(eventItemKey), ...dayItems.map(actionItemKey)])}
                 disabled={loggingKey === blankKey || (salesforceConnected && (blankMins === 0 || blankLogged))}
                 className={["shrink-0 rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors border", blankLogged ? LOGGED_BUTTON_CLASS : "bg-white border-emerald-400 text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed"].join(" ")}
               >
@@ -2208,7 +2251,7 @@ function LogTimeDayColumn({
                   <div className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
                   <p className="text-[11px] font-semibold text-emerald-900 break-words min-w-0">{a.project_name}</p>
                   {(a as PanelAssignment).auto && (
-                    <span data-testid="auto-project-badge" title="Added because an action item here belongs to this project on the account page" className="shrink-0 text-[9px] font-semibold uppercase tracking-wide text-emerald-600">auto</span>
+                    <span data-testid="auto-project-badge" title="Added because an item here belongs to this project on the account page" className="shrink-0 text-[9px] font-semibold uppercase tracking-wide text-emerald-600">auto</span>
                   )}
                 </div>
                 <button onClick={() => onRemoveProject(date, a)} className="shrink-0 text-gray-300 hover:text-red-400 transition-colors text-sm leading-none" title="Remove">×</button>
@@ -2261,7 +2304,7 @@ function LogTimeDayColumn({
                 </span>
                 <CopyButton buildText={buildProjectDescription} />
                 <button
-                  onClick={() => void logGroup(key, a.project_sf_id, projMins, buildProjectDescription())}
+                  onClick={() => void logGroup(key, a.project_sf_id, projMins, buildProjectDescription(), [...projEvents.map(eventItemKey), ...projItems.map(actionItemKey)])}
                   disabled={loggingKey === key || (salesforceConnected && (projMins === 0 || logged))}
                   className={[
                     "shrink-0 rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors border",
@@ -2343,6 +2386,7 @@ function LogTimePanel({
   // The account's own projects + goals, kept whole: `action_ids` / `goal_ids` are what
   // auto-file an action item under the project it belongs to on the account page.
   const [accountProjects, setAccountProjects] = useState<AccountProject[]>([]);
+  const projectIndex = useMemo(() => buildProjectIndex(accountProjects), [accountProjects]);
   // Rows the user removed ("×"), keyed like timeOverrides. Persisted so a remount, the
   // week totals and Log Week all honour the removal — it used to live in column state.
   const [removedRows, setRemovedRows] = useState<Set<string>>(() => new Set(lsGet<string[]>("removedRows", [])));
@@ -2352,8 +2396,35 @@ function LogTimePanel({
   const [dragProjectId, setDragProjectId] = useState<string | null>(null);
   const [weekLogState, setWeekLogState] = useState<"idle" | "logging" | "done">("idle");
   const [manuallyLoggedDays, setManuallyLoggedDays] = useState<Set<string>>(() => new Set(lsGet<string[]>("manuallyLoggedDays", [])));
+  // The individual rows (calendar items and action items) of every logged group. Persisted so the
+  // calendar grid can mark exactly those items; the grid listens for LOGGED_DATES_EVENT.
+  const [, setLoggedItems] = useState<Set<string>>(() => new Set(lsGet<string[]>("loggedItems", [])));
+  const MAX_LOGGED_ITEM_KEYS = 3000;
+  function setItemsLogged(itemKeys: string[], logged: boolean) {
+    if (itemKeys.length === 0) return;
+    setLoggedItems((prev) => {
+      const next = new Set(prev);
+      for (const k of itemKeys) { if (logged) next.add(k); else next.delete(k); }
+      // Insertion order is age: drop the oldest first so this never grows without bound.
+      const kept = [...next].slice(-MAX_LOGGED_ITEM_KEYS);
+      lsSet("loggedItems", kept);
+      window.dispatchEvent(new StorageEvent("storage", { key: LOGGED_DATES_EVENT }));
+      return new Set(kept);
+    });
+  }
+  /** The row keys of one project's group on one day — what a Log click on that group covers. */
+  function itemKeysForGroup(date: string, a: LogTimeDayAssignment): string[] {
+    const placed = effectiveItemAssignments(date);
+    const multi = isSplitDay(assignmentsForDay(date));
+    const evs = multi ? dayCalEvents(date).filter((e) => placed[`${date}::e::${e.id}`] === a.id) : dayCalEvents(date);
+    const its = multi ? dayActionItems(date).filter((i) => placed[`${date}::i::${i.airtable_id}`] === a.id) : dayActionItems(date);
+    return [...evs.map((e) => `${date}::e::${e.id}`), ...its.map((i) => `${date}::i::${i.airtable_id}`)];
+  }
   const [timeOverrides, setTimeOverrides] = useState<Record<string, number>>(() => lsGet("timeOverrides", {}));
   const [pinnedItems, setPinnedItems] = useState<Record<string, string[]>>(() => lsGet("pinnedItems", {}));
+  // Calendar meetings the user added to a day by hand (date -> event ids), whatever account they carry.
+  const [pinnedEvents, setPinnedEvents] = useState<Record<string, string[]>>(() => lsGet("pinnedEvents", {}));
+  const { reportError: reportLogTimeError } = useAppError();
   const [itemAssignments, setItemAssignments] = useState<Record<string, number>>(() => lsGet("itemAssignments", {}));
 
   const ADMIN_PROJECT_DESCRIPTIONS: Record<string, string> = {
@@ -2466,8 +2537,23 @@ function LogTimePanel({
       // eventAccountLinks covers in-session links not yet saved to DB
       const link = (e.google_event_id ? eventAccountLinks.get(e.google_event_id) : undefined)
         ?? eventAccountLinks.get(String(e.id));
+      // Added by hand: still has to be a real, attended, timed meeting, but the account no longer matters.
+      if ((pinnedEvents[date] ?? []).includes(String(e.id))) return isLoggableMeeting(e, accountName, accountName);
       return isLoggableMeeting(e, accountName, link?.accountName);
     });
+  }
+
+  /** The account a day's work_tracking block is linked to on the calendar (link, else the event's own). */
+  function blockAccountFor(date: string, airtableId: string): string | null {
+    for (const e of weekEvents) {
+      if (e.calendar_id !== "work_tracking" || e.agentpm_airtable_id !== airtableId) continue;
+      if (localDate(e.start_datetime) !== date) continue;
+      const link = (e.google_event_id ? eventAccountLinks.get(e.google_event_id) : undefined)
+        ?? eventAccountLinks.get(String(e.id));
+      const name = link?.accountName ?? e.account_name;
+      if (name && name.trim()) return name;
+    }
+    return null;
   }
 
   function dayActionItems(date: string): AirtableActionItem[] {
@@ -2489,7 +2575,7 @@ function LogTimePanel({
     // time on this day is not a timesheet row — those were the "0m" rows.
     return allActionItems.filter((i) =>
       allIds.has(i.airtable_id)
-      && itemBelongsToAccount(i, accountName)
+      && (pinned.has(i.airtable_id) || itemBelongsToAccount(i, accountName, blockAccountFor(date, i.airtable_id)))
       && !removedRows.has(`${date}::i::${i.airtable_id}`)
       && itemSecs(date, i) > 0
     );
@@ -2547,13 +2633,22 @@ function LogTimePanel({
     return projects.find((p) => p.sf_id === sfId);
   }
 
-  /** item airtable_id → its account-page project's pill, for this day's items. */
+  /**
+   * Row key (`i::<airtableId>` for an action item, `e::<eventId>` for a meeting / calendar
+   * event) → its account-page project's pill, for the rows listed that day. Only rows the
+   * panel actually lists are categorized (hidden, removed and zero-length rows never get here).
+   */
   function autoProjectsForDay(date: string): Map<string, SalesforceProject> {
     const out = new Map<string, SalesforceProject>();
     for (const item of dayActionItems(date)) {
-      const ap = projectForActionItem(item.airtable_id, accountProjects);
+      const ap = filedProjectForActionItem(item.airtable_id, projectIndex);
       const pill = ap ? pillForAccountProject(ap) : undefined;
-      if (pill) out.set(item.airtable_id, pill);
+      if (pill) out.set(`i::${item.airtable_id}`, pill);
+    }
+    for (const e of dayCalEvents(date)) {
+      const ap = filedProjectForEvent(e, projectIndex);
+      const pill = ap ? pillForAccountProject(ap) : undefined;
+      if (pill) out.set(`e::${e.id}`, pill);
     }
     return out;
   }
@@ -2589,8 +2684,8 @@ function LogTimePanel({
   function effectiveItemAssignments(date: string): Record<string, number> {
     const out = { ...itemAssignments };
     const dayAssignments = assignmentsForDay(date);
-    for (const [airtableId, pill] of autoProjectsForDay(date)) {
-      const key = `${date}::i::${airtableId}`;
+    for (const [rowKey, pill] of autoProjectsForDay(date)) {
+      const key = `${date}::${rowKey}`;
       if (key in itemAssignments) continue;
       const target = dayAssignments.find((a) => a.project === pill.id);
       if (target) out[key] = target.id;
@@ -2611,6 +2706,48 @@ function LogTimePanel({
       return next;
     });
   }
+
+  /**
+   * Add a calendar item to a Log Time day (right-click or drag from the grid). A meeting is pinned
+   * as itself; a work_tracking block is pinned as its action item. Never twice on one day.
+   */
+  function addCalendarItemToDay(eventId: number, targetDate?: string) {
+    const e = weekEvents.find((x) => x.id === eventId) ?? events.find((x) => x.id === eventId);
+    if (!e) return;
+    const date = localDate(e.start_datetime);
+    if (targetDate && targetDate !== date) {
+      reportLogTimeError("A calendar item can only be added to the day it is on.");
+      return;
+    }
+    if (!days.includes(date)) { reportLogTimeError("That day is not shown in Log Time."); return; }
+    const isBlock = e.calendar_id === "work_tracking" && !!e.agentpm_airtable_id;
+    const rowKey = isBlock ? `${date}::i::${e.agentpm_airtable_id}` : `${date}::e::${e.id}`;
+    const already = isBlock
+      ? dayActionItems(date).some((i) => i.airtable_id === e.agentpm_airtable_id)
+      : dayCalEvents(date).some((x) => x.id === e.id);
+    if (already && !removedRows.has(rowKey)) return;       // already on this day: nothing to add
+    if (isBlock) handlePinItem(date, e.agentpm_airtable_id);
+    else setPinnedEvents((prev) => {
+      const existing = prev[date] ?? [];
+      if (existing.includes(String(e.id))) return prev;
+      const next = { ...prev, [date]: [...existing, String(e.id)] };
+      lsSet("pinnedEvents", next);
+      return next;
+    });
+    if (removedRows.has(rowKey)) {
+      setRemovedRows((prev) => { const next = new Set(prev); next.delete(rowKey); lsSet("removedRows", [...next]); return next; });
+    }
+  }
+  const addCalendarItemRef = useRef(addCalendarItemToDay);
+  addCalendarItemRef.current = addCalendarItemToDay;
+  useEffect(() => {
+    function onAdd(ev: Event) {
+      const d = (ev as CustomEvent<{ eventId: number; date?: string }>).detail;
+      if (d && typeof d.eventId === "number") addCalendarItemRef.current(d.eventId, d.date);
+    }
+    window.addEventListener(ADD_TO_LOG_TIME_EVENT, onAdd);
+    return () => window.removeEventListener(ADD_TO_LOG_TIME_EVENT, onAdd);
+  }, []);
 
   function handleAssignItem(itemKey: string, assignmentId: number | null) {
     setItemAssignments((prev) => {
@@ -2758,6 +2895,11 @@ function LogTimePanel({
         lsSet("loggedDays", [...next]);
         return next;
       });
+      // The week's groups are logged, so their rows are too.
+      for (const entry of data.written ?? data.entries) {
+        const a = assignmentsForDay(entry.date).find((x) => x.project_sf_id === entry.project_sf_id);
+        if (a) setItemsLogged(itemKeysForGroup(entry.date, a), true);
+      }
       setWeekLogState("done");
       setTimeout(() => setWeekLogState("idle"), 3000);
     } catch {
@@ -2873,6 +3015,7 @@ function LogTimePanel({
             loggedDays={loggedDays}
             manuallyLogged={manuallyLoggedDays.has(date)}
             salesforceConnected={salesforceConnected}
+            onSetItemsLogged={setItemsLogged}
             onSetGroupLogged={(k, logged) => setLoggedDays((prev) => {
               const next = new Set(prev);
               if (logged) next.add(k); else next.delete(k);
@@ -3003,20 +3146,20 @@ export default function CalendarPage() {
     newEnd: string;
     revert: () => void;
   } | null>(null);
-  const allAccountsRef = useRef<{ id: number; name: string }[]>([]);
+  const allAccountsRef = useRef<AccountOption[]>([]);
   // accounts.Account ids by lowercased name, for /accounts/:id links. allAccountsRef mixes
   // AirtableAccount and Account ids, so it can't build those links.
-  const [appAccountIds, setAppAccountIds] = useState<Map<string, number>>(() => new Map());
+  // The same list, as a directory keyed by Airtable record id and by (unique) name: the one way
+  // an airtable-sourced picker entry is turned into the Django id contacts/artifacts need.
+  const [accountDirectory, setAccountDirectory] = useState<AccountDirectory>(() => emptyAccountDirectory());
   useEffect(() => {
     accountsApi.listAccounts({ page_size: "500" })
-      .then(({ data }) => setAppAccountIds(new Map(
-        (data.results as { id: number; company_name: string }[]).map((a) => [a.company_name.trim().toLowerCase(), a.id]),
-      )))
+      .then(({ data }) => setAccountDirectory(buildAccountDirectory(data.results as DjangoAccountRow[])))
       .catch(() => { /* links fall back to plain text */ });
   }, []);
   const resolveAccountId = useCallback(
-    (name: string) => appAccountIds.get(name.trim().toLowerCase()) ?? null,
-    [appAccountIds],
+    (name: string) => accountDirectory.byName.get(name.trim().toLowerCase()) ?? null,
+    [accountDirectory],
   );
   const [selectedAccountName, setSelectedAccountName] = useState<string | null>(null);
   const [logTimeModeAccount, setLogTimeModeAccount] = useState<string | null>(null);
@@ -3048,7 +3191,7 @@ export default function CalendarPage() {
   // and deliberately not persisted, so a link never reaches other weeks by surprise.
   const [updateHistorical, setUpdateHistorical] = useState(false);
   const [updateSubsequent, setUpdateSubsequent] = useState(false);
-  const linkEventToAccountRef = useRef<(accountId: number, accountName: string, eventUid: string) => void>(() => {});
+  const linkEventToAccountRef = useRef<(accountId: number, accountName: string, eventUid: string, source?: AccountSource) => void>(() => {});
   const pageRef = useRef<HTMLDivElement>(null);
   const eventsRef = useRef<CalendarEvent[]>([]);
   // Set to true during optimistic drag/resize updates so fetchEvents doesn't clobber them
@@ -3098,11 +3241,11 @@ export default function CalendarPage() {
     // truncating this list, which fed the Create Event modal's account picker.
     Promise.all([airtableApi.listAccounts({ page_size: "500" }), accountsApi.listAccounts({ page_size: "500" })])
       .then(([atRes, appRes]) => {
-        const atAccounts = (atRes.data.results as AirtableAccount[]).map((a) => ({ id: a.id, name: a.name }));
+        const atAccounts = (atRes.data.results as AirtableAccount[]).map(airtableAccountOption);
         const atNames = new Set(atAccounts.map((a) => a.name?.toLowerCase()));
         const appOnly = (appRes.data.results as { id: number; company_name: string }[])
           .filter((a) => !atNames.has(a.company_name?.toLowerCase()))
-          .map((a) => ({ id: a.id, name: a.company_name }));
+          .map(appAccountOption);
         allAccountsRef.current = [...atAccounts, ...appOnly].sort((a, b) => a.name.localeCompare(b.name));
       })
       .catch(() => {});
@@ -3128,13 +3271,14 @@ export default function CalendarPage() {
 
 
   const [loggedDates, setLoggedDates] = useState<Set<string>>(() => readLoggedDates());
+  const [loggedItemKeys, setLoggedItemKeys] = useState<Set<string>>(() => readLoggedItems());
 
   // Sync scheduled items + active timers from localStorage (updated by ActionItemsPage)
   useEffect(() => {
     function onStorage(e: StorageEvent) {
       if (e.key === SCHEDULED_ITEMS_KEY) setScheduledItems(readScheduledItems());
       if (e.key === SCHEDULED_REMINDERS_KEY) setScheduledReminders(readScheduledReminders());
-      if (e.key === LOGGED_DATES_EVENT) setLoggedDates(readLoggedDates());
+      if (e.key === LOGGED_DATES_EVENT) { setLoggedDates(readLoggedDates()); setLoggedItemKeys(readLoggedItems()); }
     }
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -3353,7 +3497,7 @@ export default function CalendarPage() {
       const match = allAccountsRef.current.find(
         (a) => a.name.toLowerCase() === accountName.toLowerCase()
       );
-      if (match) linkEventToAccountRef.current(match.id, match.name, String(created.id));
+      if (match) linkEventToAccountRef.current(match.id, match.name, String(created.id), match.source);
     }
 
     await refetchVisibleRange();
@@ -3554,7 +3698,9 @@ export default function CalendarPage() {
     []
   );
 
-  const linkEventToAccount = useCallback(async (accountId: number, accountName: string, eventUid?: string) => {
+  // `source` says which id space `accountId` is in. The server reads `account_id` as an
+  // AirtableAccount pk, so the id is sent only for "airtable"; otherwise the name alone goes out.
+  const linkEventToAccount = useCallback(async (accountId: number, accountName: string, eventUid?: string, source?: AccountSource) => {
     const uid = eventUid
       ?? (selectedEvent?.google_event_id || (selectedEvent?.id ? String(selectedEvent.id) : undefined));
     if (!uid) return;
@@ -3578,7 +3724,7 @@ export default function CalendarPage() {
     setTimeout(() => setLastLinkedEventName(null), 2500);
     try {
       const { data: linked } = await airtableApi.categorizeEvent({
-        event_uid: uid, account_id: accountId, account_name: accountName,
+        event_uid: uid, ...categorizeAccountPayload({ id: accountId, name: accountName, source }),
         update_subsequent: updateSubsequent, update_historical: updateHistorical,
       });
       const series = linked.series_updated;
@@ -3615,8 +3761,8 @@ export default function CalendarPage() {
 
   // Keep ref in sync so eventDidMount closures never stale
   useEffect(() => {
-    linkEventToAccountRef.current = (accountId, accountName, eventUid) =>
-      void linkEventToAccount(accountId, accountName, eventUid);
+    linkEventToAccountRef.current = (accountId, accountName, eventUid, source) =>
+      void linkEventToAccount(accountId, accountName, eventUid, source);
   }, [linkEventToAccount]);
 
   /**
@@ -3789,11 +3935,11 @@ export default function CalendarPage() {
     if (allAccountsRef.current.length === 0) {
       Promise.all([airtableApi.listAccounts({ page_size: "500" }), accountsApi.listAccounts({ page_size: "500" })])
         .then(([atRes, appRes]) => {
-          const atAccounts = (atRes.data.results as AirtableAccount[]).map((a) => ({ id: a.id, name: a.name }));
+          const atAccounts = (atRes.data.results as AirtableAccount[]).map(airtableAccountOption);
           const atNames = new Set(atAccounts.map((a) => a.name?.toLowerCase()));
           const appOnly = (appRes.data.results as { id: number; company_name: string }[])
             .filter((a) => !atNames.has(a.company_name?.toLowerCase()))
-            .map((a) => ({ id: a.id, name: a.company_name }));
+            .map(appAccountOption);
           allAccountsRef.current = [...atAccounts, ...appOnly].sort((a, b) => a.name.localeCompare(b.name));
         })
         .catch(() => {});
@@ -3845,8 +3991,7 @@ export default function CalendarPage() {
           task_details: assembledDescription,
           status: "Open",
           priority: "Medium",
-          account: draft.selectedAccount?.id ?? null,
-          account_name: draft.selectedAccount?.name ?? null,
+          ...actionItemAccountPayload(draft.selectedAccount),
           estimated_time: Math.round((new Date(draft.end).getTime() - new Date(draft.start).getTime()) / 60000),
         });
         const scheduled = await persistScheduledActionItem({
@@ -3896,7 +4041,7 @@ export default function CalendarPage() {
             // Link by google_event_id if available; also by numeric id as fallback
             // for events that haven't synced to Google yet
             const uid = created.data.google_event_id || String(created.data.id);
-            void linkEventToAccount(draft.selectedAccount.id, draft.selectedAccount.name, uid);
+            void linkEventToAccount(draft.selectedAccount.id, draft.selectedAccount.name, uid, draft.selectedAccount.source);
           }
           if (draft.notificationMinutes != null) {
             const dueAt = addMsToLocalISO(occ.start, -draft.notificationMinutes * 60 * 1000);
@@ -4748,8 +4893,12 @@ export default function CalendarPage() {
       ? [...scheduledCalEvents, ...activeTimerCalEvents]
       : [];
     const extraFiltered = contentView === "accounts"
-      ? accountMeetingEvents.filter((e) =>
-          selectedAccountName === null || e.owner_username === selectedAccountName
+      ? dedupeAccountMeetings(
+          accountMeetingEvents.filter((e) =>
+            selectedAccountName === null || e.owner_username === selectedAccountName
+          ),
+          events,
+          base
         )
       : [];
     // Compared people's busy time is meeting-like: shown in All / Meetings / Accounts, hidden
@@ -4976,7 +5125,7 @@ export default function CalendarPage() {
               ?? eventAccountLinks.get(String(selectedEvent.id))
               ?? null
             }
-            onDropAccount={(accountId, accountName) => void linkEventToAccount(accountId, accountName)}
+            onDropAccount={(accountId, accountName, source) => void linkEventToAccount(accountId, accountName, undefined, source)}
             onUnlink={() => selectedEvent.google_event_id && void unlinkEvent(selectedEvent.google_event_id)}
             editRequestId={eventEditRequestId}
             onUpdateEvent={isCommentableEvent(selectedEvent) ? (patch) => saveEventDetails(selectedEvent, patch) : undefined}
@@ -5061,7 +5210,7 @@ export default function CalendarPage() {
         {gridModalItem && (
           <ActionItemModal
             item={gridModalItem}
-            accountId={allAccountsRef.current.find((a) => a.name === gridModalItem.account_name)?.id}
+            accountId={resolveAccountId(gridModalItem.account_name ?? "") ?? undefined}
             teamMembers={teamMembers}
             onClose={() => setGridModalItem(null)}
             onUpdated={(updated: AirtableActionItem) => {
@@ -5097,6 +5246,7 @@ export default function CalendarPage() {
           saving={newEventSaving}
           zoomConnected={zoomConnected}
           allAccountsRef={allAccountsRef}
+          accountDirectory={accountDirectory}
         />
       )}
 
@@ -5178,6 +5328,17 @@ export default function CalendarPage() {
                   openComments({ resourceType: "calendar_event", resourceId: rid, resourceLabel: rlabel, x: cx, y: cy });
                 });
               })}
+
+              {logTimeModeAccount && (isMeeting || ctxMenu.type === "db-work") && menuBtn(
+                "Add to Log Time day", "⏱",
+                () => {
+                  const ev0 = ctxMenu.event as CalendarEvent;
+                  const row = eventsRef.current.find((x) =>
+                    x.google_event_id === ev0.google_event_id || String(x.id) === ctxMenu.airtableId);
+                  setCtxMenu(null);
+                  if (row) window.dispatchEvent(new CustomEvent(ADD_TO_LOG_TIME_EVENT, { detail: { eventId: row.id } }));
+                },
+              )}
 
               {/* 1b-ii. Attendance — the same toggle the meeting panel offers, so the
                    status can be set without opening the panel first. Meetings only:
@@ -5325,7 +5486,11 @@ export default function CalendarPage() {
                     type: isMeeting ? "action-item" : "meeting",
                     category: ev.event_category ?? "meeting",
                     accountQuery: accountName ?? "",
-                    selectedAccount: linkedAcct ? { id: linkedAcct.accountId, name: linkedAcct.accountName } : null,
+                    // Re-use the picker entry (it knows its id space); a bare `{id, name}` has no source.
+                    selectedAccount: linkedAcct
+                      ? (allAccountsRef.current.find((a) => a.name.toLowerCase() === linkedAcct.accountName.toLowerCase())
+                        ?? { id: linkedAcct.accountId, name: linkedAcct.accountName })
+                      : null,
                     description: ev.description ?? "",
                     videoConference: ev.meet_link ? (ev.meet_link.includes("meet.google.com") ? "meet" : "zoom") : "none",
                     videoConferenceUrl: ev.meet_link && !ev.meet_link.includes("meet.google.com") ? ev.meet_link : "",
@@ -5563,6 +5728,9 @@ export default function CalendarPage() {
             weekends={showWeekends}
             plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
             initialView="timeGridWeek"
+            // Events that share a time sit side by side instead of stacking, so a later event
+            // (e.g. a greyed did-not-attend one) can never cover another's title or account.
+            slotEventOverlap={false}
             customButtons={{
               toggleWeekends: {
                 text: showWeekends ? "Hide weekends" : "Show weekends",
@@ -5611,6 +5779,16 @@ export default function CalendarPage() {
                   borderColor: DID_NOT_ATTEND_BORDER,
                   textColor: readableTextColor("#d1d5db"),
                 };
+              }
+              // An item Log Time has logged (its own group was logged) is faded on its own, whatever
+              // the rest of the day looks like. Keys use the LOCAL day, as the panel does.
+              const loggedDay = localDateKey(new Date(e.start_datetime));
+              if (
+                loggedItemKeys.has(`${loggedDay}::e::${e.id}`)
+                || (e.agentpm_airtable_id && loggedItemKeys.has(`${loggedDay}::i::${e.agentpm_airtable_id}`))
+              ) {
+                const faded = fadeColor(base.backgroundColor as string);
+                return { ...base, backgroundColor: faded, borderColor: faded };
               }
               const date = e.start_datetime.slice(0, 10);
               const linkedAcctName =
@@ -5717,13 +5895,15 @@ export default function CalendarPage() {
                 el.style.outline = "";
                 const accountId = Number((window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY]);
                 const accountName = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`] || "";
+                const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
                 // Only handle account-card drops; let FC handle its own event-drag drops
                 if (!accountId) return;
                 e.preventDefault();
                 e.stopPropagation();
                 delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
                 delete (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`];
-                linkEventToAccountRef.current(accountId, accountName, uid);
+                delete (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`];
+                linkEventToAccountRef.current(accountId, accountName, uid, dragSource);
               });
               // Right-click context menu — all events
               el.addEventListener("contextmenu", (e) => {
@@ -5762,7 +5942,17 @@ export default function CalendarPage() {
               const ms = getMsFromY(wrap, (info.jsEvent as MouseEvent).clientY);
               if (ms !== null) dragInfoRef.current = { startMs: Math.round(ms / (15 * 60000)) * 15 * 60000 };
             }}
-            eventDragStop={() => { fcDragActiveRef.current = false; dragInfoRef.current = null; setHoverTooltip(null); }}
+            eventDragStop={(info) => {
+              fcDragActiveRef.current = false; dragInfoRef.current = null; setHoverTooltip(null);
+              // Dropped onto a Log Time day column below the grid: add it there.
+              if (logTimeModeAccount) {
+                const je = info.jsEvent as MouseEvent;
+                const el = typeof je?.clientX === "number" ? document.elementFromPoint(je.clientX, je.clientY) : null;
+                const dayEl = el?.closest?.("[data-logtime-day]") as HTMLElement | null;
+                const row = eventsRef.current.find((x) => x.google_event_id === info.event.extendedProps?.google_event_id || String(x.id) === info.event.id);
+                if (dayEl && row) window.dispatchEvent(new CustomEvent(ADD_TO_LOG_TIME_EVENT, { detail: { eventId: row.id, date: dayEl.dataset.logtimeDay } }));
+              }
+            }}
             eventResizeStart={(info) => {
               fcDragActiveRef.current = true;
               const wrap = calendarWrapRef.current;
@@ -5861,10 +6051,13 @@ export default function CalendarPage() {
             {calendarExpanded ? "↑" : "↓"}
           </button>
         </div>
-        {/* Pinned Claude skills: a white-button row under the calendar, scrolling sideways when it overflows */}
-        <div className="mt-3" data-testid="calendar-skills-row">
-          <PinnedSkillsSection page="calendar" variant="row" chipBackground="#fff" />
-        </div>
+        {/* Pinned Claude skills: a white-button row under the calendar, scrolling sideways when it overflows.
+            Hidden while Log Time is on: that panel takes over the space under the calendar. */}
+        {!logTimeModeAccount && (
+          <div className="mt-3" data-testid="calendar-skills-row">
+            <PinnedSkillsSection page="calendar" variant="row" chipBackground="#fff" />
+          </div>
+        )}
         </div>{/* end outer relative wrapper */}
 
         {/* Log Time panel — appears below calendar when mode is active */}

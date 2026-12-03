@@ -5,6 +5,7 @@ import { useResource } from "./useResource";
 import { useActionItemZones } from "./useActionItemZones";
 import { useAppError } from "../context/AppErrorContext";
 import type { AirtableActionItem, UserProfile } from "../types";
+import { actionItemAccountPayload } from "../lib/accountIds";
 import type { AccountAssignMap, KanbanAccount, Zone, ZonesMap } from "../types/action_items";
 
 export interface UseActionItemsParams {
@@ -46,8 +47,7 @@ export function useActionItems({ accounts = [], profile = null }: UseActionItems
     return {
       id: 0,
       airtable_id: id,
-      account: acc?.id ?? null,
-      account_name: acc?.name ?? null,
+      ...actionItemAccountPayload(acc),
       task: "",
       task_details: "",
       status: "Open",

@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Device } from "@twilio/voice-sdk";
 import VoiceButton, { VOICE_LAUNCH_EVENT } from "../VoiceButton";
+import { storeTokens } from "../../lib/auth";
 
 // --- fake @twilio/voice-sdk ------------------------------------------------
 vi.mock("@twilio/voice-sdk", () => {
@@ -104,7 +105,7 @@ async function startAndAccept() {
 describe("VoiceButton", () => {
   beforeEach(() => {
     localStorage.clear();
-    localStorage.setItem("agentpm_access", "jwt-abc");
+    storeTokens({ access: "jwt-abc" });
     FakeSocket.instances = [];
     D.reset();
     vi.stubGlobal("WebSocket", FakeSocket);
@@ -302,7 +303,7 @@ describe("VoiceButton", () => {
 describe("VoiceButton — Use in Voice launch", () => {
   beforeEach(() => {
     localStorage.clear();
-    localStorage.setItem("agentpm_access", "jwt-abc");
+    storeTokens({ access: "jwt-abc" });
     FakeSocket.instances = [];
     D.reset();
     vi.stubGlobal("WebSocket", FakeSocket);

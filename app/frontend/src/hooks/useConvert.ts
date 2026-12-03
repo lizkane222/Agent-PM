@@ -11,6 +11,7 @@
  */
 
 import { airtableApi, schedulerApi } from "../lib/api";
+import { accountNameOnlyPayload } from "../lib/accountIds";
 import { addLog, patchLog } from "../lib/appLog";
 import type { AirtableActionItem, CalendarEvent } from "../types";
 import { localDateKey } from "../lib/timelineDay";
@@ -94,8 +95,8 @@ export async function convertEventToActionItem(
     status: "Open",
     priority: "Medium",
     due_date: dueDate,
-    account: event.account ?? null,
-    account_name: event.account_name ?? null,
+    // `event.account` is a Django Account id, not an AirtableAccount pk: send the name only.
+    ...accountNameOnlyPayload(event.account_name),
   } as Partial<AirtableActionItem>);
 
   const logEntry = {
@@ -154,8 +155,8 @@ export async function convertEventToActionItemLinked(
     status: "Open",
     priority: "Medium",
     due_date: dueDate,
-    account: event.account ?? null,
-    account_name: event.account_name ?? null,
+    // `event.account` is a Django Account id, not an AirtableAccount pk: send the name only.
+    ...accountNameOnlyPayload(event.account_name),
   } as Partial<AirtableActionItem>);
 
   // Best effort: the action item is the point of the conversion, so a failure to record

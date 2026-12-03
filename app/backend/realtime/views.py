@@ -8,10 +8,12 @@ from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.permissions import AllowAny, IsAuthenticated
+
+from core.throttles import WebhookRateThrottle
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from twilio.jwt.access_token import AccessToken
-from twilio.jwt.access_token.grants import SyncGrant, VoiceGrant
+from twilio.jwt.access_token.grants import VoiceGrant
 from twilio.twiml.voice_response import Connect, VoiceResponse
 
 from .models import AgentActivityEvent, VoiceSession
@@ -44,10 +46,12 @@ logger = logging.getLogger(__name__)
 
 class SyncTokenView(APIView):
     """
-    Issue a Twilio Access Token with Sync + Voice grants.
+    Issue a Twilio Access Token with a Voice grant ONLY.
 
-    The frontend uses this token to subscribe to Sync lists for the live
-    agent activity feed, and to make/receive Voice calls via the Twilio SDK.
+    The browser uses it to make/receive calls via the Twilio SDK. It deliberately carries no
+    Sync grant: a Sync grant covers the whole service and cannot be scoped to one list, so it
+    would let any user read every user's feed. The live feed now travels over the authenticated
+    ``/ws/activity-feed/`` WebSocket. (The route keeps its name because the voice button uses it.)
     """
 
     permission_classes = [IsAuthenticated]
@@ -63,10 +67,6 @@ class SyncTokenView(APIView):
             ttl=3600,
         )
 
-        # Sync grant — lets the frontend subscribe to Sync documents/lists.
-        sync_grant = SyncGrant(service_sid=settings.TWILIO_SYNC_SERVICE_SID)
-        token.add_grant(sync_grant)
-
         # Voice grant — lets the frontend make/receive calls via the TwiML App.
         voice_grant = VoiceGrant(
             outgoing_application_sid=settings.TWILIO_TWIML_APP_SID,
@@ -78,7 +78,6 @@ class SyncTokenView(APIView):
             {
                 "token": token.to_jwt(),
                 "identity": identity,
-                "sync_service_sid": settings.TWILIO_SYNC_SERVICE_SID,
             }
         )
         return Response(serializer.data)
@@ -200,6 +199,7 @@ class VoiceTwiMLView(TwilioSignatureRequiredMixin, APIView):
     """
 
     permission_classes = [AllowAny]
+    throttle_classes = [WebhookRateThrottle]
 
     def _resolve_user(self, request):
         """The Django user behind `From="client:<pk>"`, or None if unresolvable."""
@@ -209,9 +209,8 @@ class VoiceTwiMLView(TwilioSignatureRequiredMixin, APIView):
         return resolve_user_sync(pk)
 
     def post(self, request):
-        scheme = "wss" if request.is_secure() else "ws"
-        host = request.get_host()
-        relay_url = f"{scheme}://{host}/ws/voice-relay/"
+        from core.public_url import websocket_url
+        relay_url = websocket_url(request, "/ws/voice-relay/")
 
         # Append the pre-shared VOICE_RELAY_TOKEN as a query param so the consumer
         # accepts the incoming Twilio connection. Without it, ConversationRelayConsumer
@@ -258,10 +257,11 @@ def _launch_key_belongs_to(user, key: str) -> bool:
 class VoiceStatusCallbackView(TwilioSignatureRequiredMixin, APIView):
     """
     Receives Twilio voice status-callback webhooks and keeps VoiceSession
-    in sync. Also publishes events to the Sync feed.
+    in sync. Also publishes events to the live feed.
     """
 
     permission_classes = [AllowAny]
+    throttle_classes = [WebhookRateThrottle]
 
     def post(self, request):
         call_sid = request.data.get("CallSid", "")
@@ -301,7 +301,7 @@ class VoiceStatusCallbackView(TwilioSignatureRequiredMixin, APIView):
             session.started_at = timezone.now()
             session.save(update_fields=["started_at"])
 
-        # Publish to Sync feed so the dashboard updates live.
+        # Publish to the live feed so the dashboard updates live.
         try:
             user = session.user
             if user:
@@ -309,7 +309,7 @@ class VoiceStatusCallbackView(TwilioSignatureRequiredMixin, APIView):
                 title = f"Call {db_status}: {from_number} → {to_number}"
                 publish_activity_event(user, event_type, title, metadata={"call_sid": call_sid, "status": db_status})
         except Exception as exc:
-            logger.warning("Failed to publish voice status to Sync: %s", exc)
+            logger.warning("Failed to publish voice status to the live feed: %s", exc)
 
         return HttpResponse("", status=204)
 
@@ -321,6 +321,7 @@ class VoiceRecordingCallbackView(TwilioSignatureRequiredMixin, APIView):
     """
 
     permission_classes = [AllowAny]
+    throttle_classes = [WebhookRateThrottle]
 
     def post(self, request):
         call_sid = request.data.get("CallSid", "")

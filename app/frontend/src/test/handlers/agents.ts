@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import type { AgentSession, AgentTool } from "../../types";
+import type { AgentSession, AgentTool, PrivateResult } from "../../types";
 import type { MyBudget, SkillEstimateRow, TokenBudgetOverview, UserBudgetRow } from "../../types/tokenBudget";
 
 export const mockAgentSessions: AgentSession[] = [
@@ -66,7 +66,31 @@ export const mockSkillEstimate = (overrides: Partial<SkillEstimateRow> = {}): Sk
   estimate: null, estimated_at: null, stale: true, ...overrides,
 });
 
+export const mockPrivateResult = (overrides: Partial<PrivateResult> = {}): PrivateResult => ({
+  id: "pr-1",
+  title: "Siemens contacts",
+  source_tool: "get_account_contacts",
+  columns: [
+    { key: "name", label: "Name" },
+    { key: "email", label: "Email" },
+    { key: "group", label: "Group" },
+  ],
+  rows: [
+    { name: "Ada Lovelace", email: "ada@siemens.example", group: "Engineering" },
+    { name: "Grace Hopper", email: "grace@siemens.example", group: "Engineering" },
+    { name: "Alan Turing", email: "alan@siemens.example", group: "Research" },
+  ],
+  row_count: 3,
+  truncated: false,
+  created_at: "2026-11-23T10:00:00Z",
+  expires_at: "2026-11-30T10:00:00Z",
+  message_id: null,
+  ...overrides,
+});
+
 export const agentsHandlers = [
+  // Empty by default so every existing chat test is unchanged.
+  http.get("/api/v1/agents/sessions/:id/private-results/", () => HttpResponse.json({ results: [] })),
   http.get("/api/v1/agents/token-budgets/me/", () => HttpResponse.json(mockMyBudget())),
   http.get("/api/v1/agents/token-budgets/", () => HttpResponse.json(mockBudgetOverview())),
   http.get("/api/v1/skills/agent-skills/token-estimates/", () => HttpResponse.json({ results: [] })),

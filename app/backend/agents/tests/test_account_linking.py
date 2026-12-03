@@ -26,8 +26,14 @@ def run(tool, user, **args):
 class _Base(TransactionTestCase):
     def setUp(self):
         self.user = User.objects.create_user("staffer", password="x", is_staff=True)
+        from accounts.models import Account
+        from team.models import TeamMember
+        self.member = TeamMember.objects.create(user=self.user, full_name="Staffer", email="staffer@twilio.com")
         for name in ("Archistrator", "Agent PM - FEATURES", "Siemens", "Berxi"):
             AirtableAccount.objects.create(airtable_id=f"rec{name[:4]}", name=name)
+            # create_action_item resolves the spoken name among the accounts the caller can SEE
+            # (the app's own accounts list) and files it through the app's endpoint.
+            Account.objects.create(company_name=name, airtable_id=f"rec{name[:4]}").team_members.add(self.member)
         self.push = patch("airtable_sync.write_back.push_action_item_create", return_value="recNEW1").start()
         patch("airtable_sync.write_back.push_action_item_update", return_value=True).start()
         patch("airtable_sync.sync.mirror_action_item_to_scheduler").start()
@@ -60,8 +66,10 @@ class CreateActionItemAccountTests(_Base):
         self.push.assert_called_once()
 
     def test_ambiguous_account_falls_back_and_offers_the_candidates(self):
-        AirtableAccount.objects.create(airtable_id="recE", name="Acme Corp East")
-        AirtableAccount.objects.create(airtable_id="recW", name="Acme Corp West")
+        from accounts.models import Account
+        for rid, name in (("recE", "Acme Corp East"), ("recW", "Acme Corp West")):
+            AirtableAccount.objects.create(airtable_id=rid, name=name)
+            Account.objects.create(company_name=name, airtable_id=rid).team_members.add(self.member)
         r = run("create_action_item", self.user, task="t", account_name="Acme Corp")
         self.assertEqual((r["status"], r["account_name"]), ("created", None))
         self.assertEqual(set(r["account_candidates"]), {"Acme Corp East", "Acme Corp West"})
@@ -131,21 +139,32 @@ class UpdateMeetingNotesOnlyTests(_Base):
         self.assertEqual(self.meeting.name, "Sync")
 
 
-class AirtableFailureReasonTests(_Base):
-    def test_airtable_reason_is_returned_to_the_agent(self):
-        self.push.return_value = None
-        with patch("airtable_sync.write_back.last_airtable_error",
-                   return_value='INVALID_MULTIPLE_CHOICE_OPTIONS: no select option "X"'):
-            r = run("create_action_item", self.user, task="t")
-        self.assertEqual(r["status"], "error")
-        self.assertIn("INVALID_MULTIPLE_CHOICE_OPTIONS", r["error"])
+class AppOnlyAccountNameTests(_Base):
+    """The agent passes NAMES (never an id), so the calendar's two-id-space bug cannot reach it:
+    "Admin" (an app-only workspace that carries a Django id) files under the ADMIN AirtableAccount."""
+
+    def test_admin_by_name_files_under_the_admin_airtable_account(self):
+        admin = AirtableAccount.objects.create(airtable_id="recADMINX", name="ADMIN")
+        r = run("create_action_item", self.user, task="Slack / Email", account_name="Admin")
+        self.assertEqual((r["status"], r["account_name"]), ("created", "ADMIN"), r)
+        self.assertEqual(AirtableActionItem.objects.get(task="Slack / Email").account_id, admin.pk)
+
+    def test_the_tool_schema_has_no_account_id_argument(self):
+        r = run("create_action_item", self.user, task="t", account=18)
+        self.assertEqual(r["error_code"], "invalid_arguments")
         self.assertEqual(AirtableActionItem.objects.count(), 0)
 
-    def test_failure_without_a_reason_keeps_the_generic_message(self):
+
+class AirtableFailureTests(_Base):
+    """The endpoint deletes the local row when Airtable refuses, and says so without Airtable's text."""
+
+    def test_an_airtable_failure_is_reported_and_leaves_nothing_behind(self):
         self.push.return_value = None
-        with patch("airtable_sync.write_back.last_airtable_error", return_value=""):
-            r = run("create_action_item", self.user, task="t")
-        self.assertEqual(r["error"], "Airtable write failed — item not created.")
+        r = run("create_action_item", self.user, task="t")
+        self.assertEqual(r["status"], "error")
+        self.assertEqual(r["error_code"], "upstream_unavailable")
+        self.assertIn("Airtable", r["message"])
+        self.assertEqual(AirtableActionItem.objects.count(), 0)
 
 
 class CreateCalendarEventDateGuardTests(_Base):

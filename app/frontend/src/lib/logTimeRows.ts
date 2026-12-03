@@ -56,8 +56,14 @@ export function isLoggableMeeting(
  * panel also takes items with no account (personal overhead), but no longer every other
  * account's items, which is how customer work used to appear under Admin.
  */
-export function itemBelongsToAccount(item: Pick<AirtableActionItem, "account_name">, accountName: string): boolean {
+export function itemBelongsToAccount(
+  item: Pick<AirtableActionItem, "account_name">,
+  accountName: string,
+  blockAccountName?: string | null,
+): boolean {
   if (item.account_name && item.account_name.trim()) return sameName(item.account_name, accountName);
+  // No account of its own: the account its calendar block is linked to decides (what the grid shows).
+  if (blockAccountName && blockAccountName.trim()) return sameName(blockAccountName, accountName);
   return isAdminAccount(accountName);
 }
 

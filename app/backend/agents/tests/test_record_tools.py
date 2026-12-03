@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from accounts.models import Account, AccountArtifact, AccountNote, AccountProject, CustomerContact
 from agents.mcp_server import mcp_server
+from agents.tests.helpers_private import stored, stored_text
 from airtable_sync.models import AirtableAccount, AirtableActionItem, ActionItemStep
 from comments.models import Comment
 from scheduler.models import CalendarEvent, MeetingNote, Reminder, Task
@@ -133,7 +134,11 @@ class AccountScopedToolTests(_Base):
     def test_account_note_list_and_edit_own_only(self):
         mine = AccountNote.objects.create(account=self.mine, author=self.me, content="hi")
         theirs = AccountNote.objects.create(account=self.mine, author=self.other, content="theirs")
-        self.assertEqual(len(run("list_account_notes", self.me, account_name="Archistrator")["notes"]), 2)
+        listed = run("list_account_notes", self.me, account_name="Archistrator")
+        # Account notes are customer data: counted for the model, shown to the user.
+        self.assertEqual(listed["private_result"]["row_count"], 2)
+        self.assertNotIn("theirs", str(listed))
+        self.assertIn("theirs", stored_text(listed))
         self.assertEqual(run("update_account_note", self.me, note_id=mine.pk, content="edited")["status"], "updated")
         # The view scopes edits to the author.
         self.assertEqual(run("update_account_note", self.me, note_id=theirs.pk, content="x")["error_code"], "not_found")
@@ -147,7 +152,11 @@ class ContactToolTests(_Base):
         self.assertEqual(run("update_customer_contact", self.me, contact_id=cid, email="pat@a.test")["status"], "updated")
         n = run("add_contact_note", self.me, contact_id=cid, content="Wants SSO")
         self.assertEqual(n["status"], "created", n)
-        self.assertEqual(run("list_customer_contacts", self.me, account_name="Archistrator")["contacts"][0]["notes_count"], 1)
+        listed = run("list_customer_contacts", self.me, account_name="Archistrator")
+        self.assertEqual(listed["private_result"]["row_count"], 1)
+        self.assertNotIn("pat@a.test", str(listed))
+        self.assertIn("pat@a.test", stored_text(listed))
+        self.assertEqual(stored(listed)[0].rows[0]["notes_count"], 1)
 
     def test_cannot_touch_contacts_on_other_accounts(self):
         c = CustomerContact.objects.create(account=self.theirs, name="Their contact")
@@ -231,7 +240,7 @@ class MeetingNoteAndCommentTests(_Base):
         self.assertEqual(r["status"], "created", r)
         note = MeetingNote.objects.get(pk=r["note"]["id"])
         self.assertNotIn("<b>", note.html)  # escaped, not injected as markup
-        self.assertEqual(len(run("list_meeting_notes", self.me, event_id=self.event.pk)["notes"]), 1)
+        self.assertEqual(run("list_meeting_notes", self.me, event_id=self.event.pk)["private_result"]["row_count"], 1)
 
     def test_cannot_add_notes_to_another_users_event(self):
         r = run("add_meeting_note", self.me, event_id=self.their_event.pk, text="x")
@@ -245,7 +254,9 @@ class MeetingNoteAndCommentTests(_Base):
                     content="Reply", reply_to_comment_id=c["comment"]["id"])
         self.assertEqual(reply["status"], "created", reply)
         thread = run("list_comments", self.me, resource_type="calendar_event", resource_id=self.event.pk)
-        self.assertEqual(thread["comments"][0]["replies"][0]["content"], "Reply")
+        self.assertEqual(thread["private_result"]["row_count"], 1)
+        self.assertNotIn("Reply", str(thread))
+        self.assertIn("Reply", stored_text(thread))
 
     def test_cannot_comment_on_a_record_you_cannot_see(self):
         r = run("add_comment", self.me, resource_type="calendar_event", resource_id=self.their_event.pk, content="x")

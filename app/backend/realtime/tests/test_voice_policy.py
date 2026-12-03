@@ -124,6 +124,8 @@ class ConfirmToolsTests(SimpleTestCase):
         # Notifies a colleague with a private note. In-app only, but it is a message to another
         # person, so a misheard name must be audible before it is delivered.
         "leave_note_for",
+        # Lets Claude READ customer/people data that is normally kept from it.
+        "send_private_result_to_claude",
     }
 
     def test_gate_covers_exactly_the_expected_tools(self):
@@ -201,7 +203,7 @@ class ConfirmToolsTests(SimpleTestCase):
 
     def test_categories_are_valid(self):
         for name, spec in VOICE_CONFIRM_TOOLS.items():
-            self.assertIn(spec.category, ("destructive", "outbound"), name)
+            self.assertIn(spec.category, ("destructive", "outbound", "privacy"), name)
 
     def test_every_summarizer_handles_missing_arguments(self):
         """A KeyError here would break the gate open on a malformed tool call."""

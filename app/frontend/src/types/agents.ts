@@ -116,6 +116,8 @@ export interface SkillRunResult {
   run_id?: string | null;
   /** Set when the data was too big for one chat message and is stored for the agent to read in parts. */
   data_staged?: { parts: number; characters: number } | null;
+  /** Customer/people lookups kept out of Claude for this run (optional; absent on older servers). */
+  private_results?: Array<{ id: string; title: string; row_count: number; kind?: string }>;
 }
 
 /** The pages a skill can be pinned to. Mirrors `SkillPagePin.PAGES` on the server. */
@@ -225,4 +227,37 @@ export interface AgentTool {
   skill_safe: boolean;
   /** The server refuses it until the user explicitly approves the exact call. */
   requires_confirmation: boolean;
+}
+
+// ── Private results: customer/people data kept out of Claude ─────────────────
+
+export interface PrivateResultColumn {
+  key: string;
+  label: string;
+}
+
+export type PrivateResultCell = string | number | null;
+
+/** A table the server holds for the user. Claude is told a handle and a row count, never the values. */
+export interface PrivateResult {
+  id: string;
+  title: string;
+  source_tool: string;
+  columns: PrivateResultColumn[];
+  /** Up to 500 rows inline. Empty when `truncated`: load them with getPrivateResult. */
+  rows: Array<Record<string, PrivateResultCell>>;
+  row_count: number;
+  truncated: boolean;
+  created_at: string;
+  expires_at: string;
+  /** The assistant message the result belongs to (session listing only). */
+  message_id?: number | null;
+}
+
+/** What the confirmation prompt asks about: a stored result Claude would have to read. */
+export interface PrivateSendRequest {
+  result_id: string;
+  title: string;
+  row_count: number;
+  columns: string[];
 }

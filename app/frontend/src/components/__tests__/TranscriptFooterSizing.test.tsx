@@ -6,10 +6,11 @@ vi.mock("@twilio/voice-sdk", () => ({ Device: class {}, Call: class {} }));
 vi.mock("../VoiceButton", () => ({ default: () => null }));
 
 import TranscriptFooter from "../TranscriptFooter";
+import { storeTokens } from "../../lib/auth";
 
 let contentHeight = 20;
 beforeEach(() => {
-  localStorage.setItem("agentpm_access", "jwt-abc");
+  storeTokens({ access: "jwt-abc" });
   Element.prototype.scrollIntoView = vi.fn();
   contentHeight = 20;
   Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get: () => contentHeight });

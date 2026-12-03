@@ -152,9 +152,9 @@ def _in_range(value: str | None, span: tuple[date, date] | None) -> bool:
     return span[0] <= d <= span[1]
 
 
-def _clip(text: str | None) -> str:
+def _clip(text: str | None, limit: int = MAX_TEXT) -> str:
     text = (text or "").strip()
-    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "…"
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def _req(user, path, params=None):
@@ -170,10 +170,33 @@ def resolve_account(user, name: str) -> dict | None:
     return accounts[res.match] if res.match else None
 
 
-def expand_keyword(user, kw: dict, today: date | None = None) -> dict:
+# Kinds whose rows are customer or people content (notes, summaries, artifact descriptions). They are
+# never pasted into a prompt: a run turns them into a stored PrivateResult and the model gets a handle
+# (agents/private_results.py). `all-action-items` is the user's own work and stays readable.
+PRIVATE_KINDS = {"all-meeting-notes", "all-artifacts", "all-account-notes"}
+PRIVATE_KIND_NAMES = {"all-meeting-notes": "meeting_notes", "all-artifacts": "artifacts",
+                      "all-account-notes": "account_notes"}
+FULL_TEXT = 20_000
+
+
+def to_private(expansion: dict, kind: str | None = None):
+    """A successful private-kind expansion (made with ``full=True``) as a ``PrivateResult``."""
+    from agents.private_results import PrivateResult
+
+    kind = PRIVATE_KIND_NAMES[kind or expansion["kind"]]
+    return PrivateResult(
+        title=f"{expansion.get('label', 'Records')} - {expansion.get('account', '')}", rows=list(expansion["rows"]),
+        account_label=expansion["account"], kind=kind, source_tool="skill_keyword",
+        truncated=expansion.get("total", 0) > len(expansion["rows"]))
+
+
+def expand_keyword(user, kw: dict, today: date | None = None, *, full: bool = False) -> dict:
     """
     Expand one parsed keyword. Returns {raw, ok, label, account, range, rows|error}.
     Errors are data, so one bad keyword doesn't sink the rest of a run.
+
+    `full=True` keeps every row and long text (for a private result the model never reads); the default
+    trims to what fits in a prompt.
     """
     base = {"raw": kw["raw"], "kind": kw["kind"]}
     if kw["kind"] not in KINDS:
@@ -187,17 +210,18 @@ def expand_keyword(user, kw: dict, today: date | None = None) -> dict:
         if not acct:
             return {**base, "ok": False, "error": f"No account of yours matches '{kw['account']}'."}
         name, aid = acct["company_name"], acct["id"]
+        lim = FULL_TEXT if full else MAX_TEXT
         if kw["kind"] == "all-action-items":
             rows = [
                 {"task": r.get("task"), "status": r.get("status"), "due": r.get("due_date"),
-                 "assignee": r.get("assignee_name"), "details": _clip(r.get("task_details"))}
+                 "assignee": r.get("assignee_name"), "details": _clip(r.get("task_details"), lim)}
                 for r in rest_bridge.results(_req(user, "airtable/action-items/", {"account_name": name}))
                 if _in_range(r.get("due_date") or r.get("created_at"), span)
             ]
         elif kw["kind"] == "all-meeting-notes":
             rows = [
                 {"meeting": r.get("name"), "date": r.get("date"),
-                 "notes": _clip(r.get("gong_notes") or r.get("zoom_notes") or r.get("expected_topics"))}
+                 "notes": _clip(r.get("gong_notes") or r.get("zoom_notes") or r.get("expected_topics"), lim)}
                 for r in rest_bridge.results(
                     _req(user, "airtable/meetings/", {"account_name": name, "page_size": 500}))
                 if _in_range(r.get("date"), span)
@@ -205,12 +229,12 @@ def expand_keyword(user, kw: dict, today: date | None = None) -> dict:
         elif kw["kind"] == "all-artifacts":
             rows = [
                 {"name": r.get("name"), "type": r.get("artifact_type"), "url": r.get("url"),
-                 "description": _clip(r.get("description"))}
+                 "description": _clip(r.get("description"), lim)}
                 for r in rest_bridge.results(_req(user, f"accounts/accounts/{aid}/artifacts/"))
             ]
         else:  # all-account-notes
             rows = [
-                {"note": _clip(r.get("content")), "author": r.get("author_username"), "at": r.get("created_at")}
+                {"note": _clip(r.get("content"), lim), "author": r.get("author_username"), "at": r.get("created_at")}
                 for r in rest_bridge.results(_req(user, f"accounts/accounts/{aid}/notes/"))
                 if _in_range(r.get("created_at"), span)
             ]
@@ -222,14 +246,27 @@ def expand_keyword(user, kw: dict, today: date | None = None) -> dict:
     return {
         **base, "ok": True, "label": label, "account": name,
         "range": [span[0].isoformat(), span[1].isoformat()] if span else None,
-        "total": len(rows), "rows": rows[:MAX_ROWS],
+        "total": len(rows), "rows": rows if full else rows[:MAX_ROWS],
     }
+
+
+PRIVATE_DATA_NOTE = (
+    "PRIVATE DATA — each <private_data> tag below is a lookup the server already ran for you. Its contents "
+    "are customer or people data and are NOT shown to you. Use list_account_people, query_account_records, "
+    "transform_private_result, describe_private_result and export_private_result to filter, format, count or "
+    "export it on the server; if you truly need to read it, call send_private_result_to_claude and the user will "
+    "be asked first.")
 
 
 def render_expansion(result: dict) -> str:
     """Prompt text for one expanded keyword."""
     if not result.get("ok"):
         return f"{result['raw']}: could not be resolved — {result.get('error')}"
+    if result.get("private_id"):
+        # One short tag per lookup; PRIVATE_DATA_NOTE (once per prompt) says what the tags mean.
+        span = f" ({result['range'][0]} to {result['range'][1]})" if result.get("range") else ""
+        return (f'{result["label"]} for {result["account"]}{span}: <private_data id="{result["private_id"]}" '
+                f'kind="{result.get("private_kind", "")}" rows="{result.get("private_rows", 0)}" />')
     span = f" ({result['range'][0]} to {result['range'][1]})" if result.get("range") else ""
     head = f"{result['label']} for {result['account']}{span} — {result['total']} found"
     if result["total"] > len(result["rows"]):

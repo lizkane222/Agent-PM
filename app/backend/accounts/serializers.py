@@ -6,6 +6,7 @@ from rest_framework import serializers
 
 from comments.serializers import _user_display_name
 
+from core.public_url import absolute_url
 from .artifact_images import delete_image_file, image_upload_error
 from .models import Account, AccountArtifact, ArtifactNote, AccountNote, AccountProject, AccountQuickLink, AccountRole, AccountTicket, CustomerContact, CustomerContactNote, ProjectMember
 
@@ -57,13 +58,13 @@ class AccountArtifactSerializer(serializers.ModelSerializer):
         if not obj.custom_image:
             return None
         request = self.context.get("request")
-        return request.build_absolute_uri(obj.custom_image.url) if request else obj.custom_image.url
+        return absolute_url(request, obj.custom_image.url) if request else obj.custom_image.url
 
     def get_preview_image_url(self, obj):
         if not obj.preview_image:
             return None
         request = self.context.get("request")
-        return request.build_absolute_uri(obj.preview_image.url) if request else obj.preview_image.url
+        return absolute_url(request, obj.preview_image.url) if request else obj.preview_image.url
 
     def validate_custom_image(self, value):
         if value is not None:
@@ -89,7 +90,7 @@ class AccountArtifactSerializer(serializers.ModelSerializer):
         if obj.file:
             request = self.context.get("request")
             if request:
-                return request.build_absolute_uri(obj.file.url)
+                return absolute_url(request, obj.file.url)
             return obj.file.url
         return obj.url or None
 

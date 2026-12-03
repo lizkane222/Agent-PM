@@ -12,8 +12,8 @@ GOOD_KEY = "k" * 50
 
 
 def _settings(**env):
-    base = {k: v for k, v in os.environ.items() if not k.startswith(("DJANGO_", "CSRF_", "DRF_"))}
-    base.update({"DJANGO_SETTINGS_MODULE": "core.settings", "DJANGO_DEBUG": "False",
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("DJANGO_", "CSRF_", "DRF_", "REDIS_", "PUBLIC_"))}
+    base.update({"REDIS_ALLOW_INSECURE": "True", "DJANGO_SETTINGS_MODULE": "core.settings", "DJANGO_DEBUG": "False",
                  "DJANGO_SECRET_KEY": GOOD_KEY})
     base.update(env)
     code = (

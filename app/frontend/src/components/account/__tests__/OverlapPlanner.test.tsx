@@ -122,12 +122,15 @@ describe("OverlapPlanner", () => {
     });
     it("copies a multi-zone text and sends nothing", async () => {
       render1([{ id: "1", name: "Ann", zone: "America/Chicago" }]);
-      fireEvent.click(screen.getByRole("button", { name: "Copy Times" }));
+      fireEvent.click(screen.getByRole("button", { name: "Copy Timeslot" }));
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
       const text = writeText.mock.calls[0][0] as string;
-      expect(text).toContain("Proposed meeting time:");
-      expect(text).toContain("You (America/Los_Angeles): Mon 9:00 AM - 3:00 PM PST");
-      expect(text).toContain("Ann (America/Chicago): Mon 11:00 AM - 5:00 PM CST");
+      expect(text.split("\n")[0]).toBe("Available Meeting Times : Mon 3/2");
+      expect(text).not.toContain("Proposed meeting time");
+      expect(text).toContain("You (PST): 9:00 AM - 3:00 PM PST");
+      expect(text).toContain("Ann (CST): 11:00 AM - 5:00 PM CST");
+      expect(text).not.toMatch(/America\//);
+      expect(text).not.toMatch(/\): Mon /);
       expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
     });
   });

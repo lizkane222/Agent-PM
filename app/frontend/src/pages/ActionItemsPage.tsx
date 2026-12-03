@@ -12,6 +12,7 @@ import { useCommentMenuItem } from "../components/comments/commentMenuItem";
 import type { AccountProject } from "../types/accounts";
 import type { ActionItemAttachment, ActionItemDependency, AirtableActionItem, AirtableAccount, TeamMember, UserProfile } from "../types";
 import { addLog } from "../lib/appLog";
+import { actionItemAccountPayload } from "../lib/accountIds";
 import { logActionItemUpdate, changedActionItemFields } from "../lib/actionItemLog";
 import { convertActionItemToEvent, restoreConversion } from "../hooks/useConvert";
 import { useLogGlow } from "../hooks/useLogGlow";
@@ -3535,7 +3536,7 @@ export default function ActionItemsPage() {
     setAllItems((prev) => prev.map((i) => {
       if (!i.airtable_id.startsWith("local-")) return i;
       if ((zones[i.airtable_id] ?? "unstaged") !== "unstaged") return i;
-      return { ...i, account: acc?.id ?? null, account_name: acc?.name ?? null };
+      return { ...i, ...actionItemAccountPayload(acc) };
     }));
   }
 
@@ -3554,8 +3555,7 @@ export default function ActionItemsPage() {
     return {
       id: 0,
       airtable_id: id,
-      account: acc?.id ?? null,
-      account_name: acc?.name ?? null,
+      ...actionItemAccountPayload(acc),
       task: "",
       task_details: "",
       status: "Open",
@@ -3923,7 +3923,7 @@ export default function ActionItemsPage() {
     }
 
     const updates: Partial<AirtableActionItem> = acc
-      ? { account_name: acc.name, account: acc.id }
+      ? actionItemAccountPayload(acc)
       : { account_name: null, account: null };
     // The per-user Admin workspace is private to its assignee, so filing a card there has
     // to name one — an unassigned Admin item is shared with everyone.
@@ -4069,7 +4069,7 @@ export default function ActionItemsPage() {
       const acc = reassign && accountKey !== "none" ? accounts.find((a) => a.key === accountKey) : null;
       const updates: Partial<AirtableActionItem> = {
         status: "Done",
-        ...(acc ? { account_name: acc.name, account: acc.source === "airtable" ? acc.id : null } : {}),
+        ...(acc ? actionItemAccountPayload(acc) : {}),
       };
       setAllItems((prev) => prev.map((i) => i.airtable_id === resolvedId ? { ...i, ...updates } : i));
       if (!resolvedId.startsWith("local-")) {
@@ -4763,7 +4763,7 @@ export default function ActionItemsPage() {
       {editItem && !editItem.airtable_id.startsWith("local-") && (
         <ActionItemModal
           item={editItem}
-          accountId={accounts.find((a) => a.name === editItem.account_name)?.id}
+          // No id: `accounts` mixes AirtableAccount and app ids; the modal wants a Django Account id. The artifact picker resolves it by name.
           teamMembers={teamMembers}
           onClose={() => setEditItem(null)}
           onUpdated={handleItemUpdated}

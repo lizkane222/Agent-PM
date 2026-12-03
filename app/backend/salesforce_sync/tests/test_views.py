@@ -471,7 +471,7 @@ class LogTimeEventActivityTest(APITestCase):
     URL = "/api/v1/salesforce/log-time/"
 
     def setUp(self):
-        patcher = mock.patch("realtime.sync._get_sync_client", return_value=None)
+        patcher = mock.patch("realtime.sync.get_channel_layer", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
         cache.clear()

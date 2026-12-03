@@ -224,8 +224,13 @@ class RunAssemblyTests(APITestCase):
                 "range": None, "total": 1, "rows": [{"name": "Deck"}]}) as m:
             r = self._run(s, {"free_text": "@#--all-artifacts-acme"})
         self.assertEqual(m.call_args[0][0], self.owner)
+        # Artifact text is customer data: the prompt carries a handle, never the record.
+        self.assertIn("<private_data", r.data["prompt"])
         self.assertIn("Artifacts for Acme Corp", r.data["prompt"])
-        self.assertIn("name: Deck", r.data["prompt"])
+        self.assertNotIn("Deck", r.data["prompt"])
+        self.assertEqual(r.data["private_results"][0]["row_count"], 1)
+        from agents.models import StoredPrivateResult
+        self.assertIn("Deck", str(StoredPrivateResult.objects.get().rows))
 
     def test_script_is_plain_text(self):
         s = _skill(self.owner, instructions="## Heading\n* **bold** step")
@@ -647,8 +652,13 @@ class ArtifactLookupOnARealServerTests(APITestCase):
                              HTTP_HOST="localhost")
         self.assertEqual(r.status_code, 200, getattr(r, "content", b"")[:200])
         self.assertEqual(r.data["warnings"], [])
-        self.assertIn("Artifacts for Files Inc — 1 found", r.data["prompt"])
-        self.assertIn("name: deck.pdf", r.data["prompt"])
+        # The lookup worked (one row), but the file's details are customer data kept out of the prompt.
+        self.assertIn('<private_data', r.data["prompt"])
+        self.assertIn('rows="1"', r.data["prompt"])
+        self.assertNotIn("deck.pdf", r.data["prompt"])
+        self.assertEqual(r.data["private_results"][0]["row_count"], 1)
+        from agents.models import StoredPrivateResult
+        self.assertIn("deck.pdf", str(StoredPrivateResult.objects.get().rows))
 
     @override_settings(ALLOWED_HOSTS=["localhost", "127.0.0.1"])
     def test_voice_start_succeeds_too(self):

@@ -160,8 +160,20 @@ describe("formatting and grouping", () => {
     const rows = groupByZone([{ id: "1", name: "Ann", zone: "America/Chicago" }], "America/Los_Angeles");
     const s = Date.UTC(2026, 2, 2, 17, 0);
     const text = buildCopyText(rows, { startMs: s, endMs: s + HOUR });
-    expect(text).toContain("You (America/Los_Angeles): Mon 9:00 AM - 10:00 AM PST");
-    expect(text).toContain("Ann (America/Chicago): Mon 11:00 AM - 12:00 PM CST");
+    expect(text).toBe([
+      "Available Meeting Times : Mon 3/2",
+      "You (PST): 9:00 AM - 10:00 AM PST",
+      "Ann (CST): 11:00 AM - 12:00 PM CST",
+    ].join("\n"));
+  });
+  it("copies several slots under one heading, and flags a person whose day differs", () => {
+    const rows = groupByZone([{ id: "1", name: "Taka", zone: "Asia/Tokyo" }], "America/Los_Angeles");
+    const a = Date.UTC(2026, 2, 2, 17, 0), b = Date.UTC(2026, 2, 2, 21, 0);
+    const text = buildCopyText(rows, [{ startMs: a, endMs: a + HOUR }, { startMs: b, endMs: b + HOUR }]);
+    expect(text.match(/Available Meeting Times/g)).toHaveLength(1);
+    expect(text).not.toContain("Proposed");
+    expect(text).toMatch(/Taka \(.+\): 2:00 AM - 3:00 AM .+ \(\+1 day\)/);   // Tuesday in Tokyo
+    expect(text.split("\n\n")).toHaveLength(2);
   });
   it("todayISO uses the zone's date", () => {
     const now = new Date("2026-03-02T03:00:00Z");

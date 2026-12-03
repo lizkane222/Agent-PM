@@ -10,6 +10,8 @@ from django.http import HttpResponse
 from google_auth_oauthlib.flow import Flow
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
+
+from core.throttles import WebhookRateThrottle
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from core.mixins import TwilioSignatureRequiredMixin  # shared, single canonical copy
@@ -439,6 +441,10 @@ def _push_new_agentpm_events(user, service, window_start, window_end):
 #: handful; a larger number means something else is wrong and a human should look.
 MAX_TWIN_DELETES_PER_SYNC = 20
 
+#: Most master/instance row merges one pull performs (see `scheduler.event_merge`). A real
+#: single->recurring conversion yields a handful; more means something else is wrong.
+MAX_MASTER_MERGES_PER_SYNC = 20
+
 
 def _original_for_twin(user, google_event_id, calendar_id, airtable_id, start_dt):
     """The local row an incoming Google event duplicates, or None.
@@ -591,6 +597,7 @@ def _sync_google_calendar(user, creds):
     created = updated = 0
     cancelled_count = 0
     twin_deletes = 0
+    master_merges = 0
     seen_ids = set()
     next_sync_token = ""
     while True:
@@ -752,6 +759,24 @@ def _sync_google_calendar(user, creds):
                 if stub:
                     obj.agentpm_airtable_id = stub.airtable_id
                     obj.save(update_fields=["agentpm_airtable_id"])
+            # An event first imported as a single event (plain id) that later became recurring comes
+            # back as `<master>_<date>`; merge the old plain-id row into the new instance row so the
+            # occurrence is never held twice. DB only (no Google call); a failure leaves both rows.
+            recurring_master = item.get("recurringEventId") or ""
+            if (was_created and recurring_master and item["id"].startswith(recurring_master + "_")
+                    and master_merges < MAX_MASTER_MERGES_PER_SYNC):
+                try:
+                    from scheduler.event_merge import merge_master_into_instance
+
+                    master_row = CalendarEvent.objects.filter(
+                        owner=user, google_event_id=recurring_master).first()
+                    if master_row is not None:
+                        obj.refresh_from_db()
+                        rep = merge_master_into_instance(master_row, obj)
+                        if rep.merged:
+                            master_merges += 1
+                except Exception:
+                    logger.exception("Google Calendar sync: could not merge master row for %s", user)
             seen_ids.add(item["id"])
             if was_created:
                 created += 1
@@ -1910,6 +1935,7 @@ class TwilioWebhookView(TwilioSignatureRequiredMixin, APIView):
     """Receive inbound Twilio webhooks (voice, SMS, status callbacks)."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [WebhookRateThrottle]
 
     def post(self, request):
         log = WebhookLog.objects.create(
@@ -1926,6 +1952,7 @@ class SlackWebhookView(APIView):
     """Receive inbound Slack event webhooks."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [WebhookRateThrottle]
 
     def post(self, request):
         if not settings.SLACK_SIGNING_SECRET:
@@ -2988,7 +3015,7 @@ class GoogleCalendarWebhookView(APIView):
 
     authentication_classes = []
     permission_classes = []
-    throttle_classes = []
+    throttle_classes = [WebhookRateThrottle]
 
     def post(self, request):
         from .calendar_sync import user_for_channel

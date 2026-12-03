@@ -456,7 +456,7 @@ describe("ArtifactsPanel — images and file icons", () => {
     renderPanel();
     await waitFor(() => screen.getByText("Product Spec"));
     const card = screen.getByText("Product Spec").closest("[draggable]")!;
-    expect(card.querySelector("img")!.getAttribute("src")).toContain("domain=wiki.acme-corp.io");
+    expect(card.querySelector("img")!.getAttribute("src")).toBe("https://wiki.acme-corp.io/favicon.ico");
   });
 
   it("the edit modal sends a replacement image as multipart", async () => {

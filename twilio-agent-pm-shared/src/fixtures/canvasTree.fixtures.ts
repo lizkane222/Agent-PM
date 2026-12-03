@@ -85,7 +85,7 @@ export const DEEP_CLONE_FIXTURES: DeepCloneFixture[] = [
 // ── RichText props — sanitization invariant ───────────────────────────────────
 //
 // props.html on a RichText node is untrusted user content. The core package
-// stores it as-is (schema: z.record(z.unknown())) because sanitization is a
+// stores it as-is (schema: z.record(z.string(), z.unknown())) because sanitization is a
 // rendering concern — the Brain/Arms boundary means no DOM APIs here.
 //
 // The XSS payloads below verify that the schema round-trips arbitrary HTML

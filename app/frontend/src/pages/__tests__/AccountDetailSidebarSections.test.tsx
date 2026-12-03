@@ -177,7 +177,7 @@ describe("AccountDetailPage — sidebar fields and section folding", () => {
   it("folds the right detail panel and keeps that choice", async () => {
     const first = await renderPage();
     const right = await screen.findByTestId("right-sidebar");
-    expect(right.className).toContain("w-80");
+    expect(right.className).toContain("w-52");   // empty: the slim width
     fireEvent.click(within(right).getByRole("button", { name: "Collapse detail panel" }));
     expect(right.className).toContain("w-9");
     first.unmount();

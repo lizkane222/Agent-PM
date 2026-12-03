@@ -15,7 +15,9 @@
   "bin": {
     "agentpm-cli": "./dist/adapters/cli/entry.js"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc && node -e \"import('node:fs').then(fs => fs.chmodSync('./dist/adapters/cli/entry.js', '755'))\"",
     "dev": "tsc --watch",
@@ -24,7 +26,7 @@
     "test:fixtures": "node --experimental-vm-modules node_modules/.bin/jest --testPathPattern=fixtures"
   },
   "dependencies": {
-    "zod": "^3.23.8"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/jest": "^29.5.12",

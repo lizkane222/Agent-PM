@@ -2108,6 +2108,257 @@ class UnassignedAndTeamMemberAssigneeWriteTests(APITestCase):
         self.assertFalse(_can_write_action_item(loner, item))
 
 
+class AccountIdSpaceCollisionTests(APITestCase):
+    """Regression: the calendar's account pickers mix AirtableAccount ids with Django `Account` ids
+    (an account that exists only in the app — each user's "Admin" workspace — carries its Django id).
+    The create path read that number as an AirtableAccount id, so an action item made for "Admin"
+    (Django id 18) was filed under whichever AirtableAccount happened to have pk 18 (GoodInside)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user("collide", password="{PASSWORD}", is_staff=True)
+        self.client.force_authenticate(user=self.user)
+        self.admin_at = AirtableAccount.objects.create(airtable_id="recADMIN", name="ADMIN")
+        self.other_at = AirtableAccount.objects.create(airtable_id="recGOOD", name="GoodInside")
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recSLACK")
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_create_with_a_colliding_id_and_a_name_files_under_the_named_account(self, _m, _p):
+        resp = self.client.post(
+            "/api/v1/airtable/action-items/",
+            # `account` is a Django id that happens to equal GoodInside's AirtableAccount pk.
+            {"task": "Slack / Email", "status": "Open", "priority": "Medium",
+             "account": self.other_at.pk, "account_name": "Admin"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        item = AirtableActionItem.objects.get(airtable_id="recSLACK")
+        self.assertEqual(item.account_id, self.admin_at.pk)
+        self.assertEqual(resp.data["account_name"], "ADMIN")
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recSAME")
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_create_with_a_matching_id_and_name_is_unchanged(self, _m, _p):
+        resp = self.client.post(
+            "/api/v1/airtable/action-items/",
+            {"task": "T", "status": "Open", "priority": "Medium",
+             "account": self.other_at.pk, "account_name": "goodinside"},  # case differs only
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(AirtableActionItem.objects.get(airtable_id="recSAME").account_id, self.other_at.pk)
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recDRIFT")
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_a_name_that_matches_nothing_falls_back_to_the_id(self, _m, _p):
+        """An account whose Django name drifted from its Airtable name still resolves by id."""
+        resp = self.client.post(
+            "/api/v1/airtable/action-items/",
+            {"task": "T", "status": "Open", "priority": "Medium",
+             "account": self.other_at.pk, "account_name": "GoodInside Holdings, Inc."},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(AirtableActionItem.objects.get(airtable_id="recDRIFT").account_id, self.other_at.pk)
+
+    @patch("airtable_sync.views.get_table")
+    def test_reassigning_with_a_colliding_id_and_a_name_also_follows_the_name(self, mock_get_table):
+        mock_get_table.return_value = MagicMock()
+        item = AirtableActionItem.objects.create(airtable_id="recMOVE", task="T", account=self.other_at)
+        resp = self.client.patch(
+            f"/api/v1/airtable/action-items/{item.airtable_id}/fields/",
+            {"account": self.other_at.pk, "account_name": "Admin"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        item.refresh_from_db()
+        self.assertEqual(item.account_id, self.admin_at.pk)
+
+    def test_resolver_directly(self):
+        from airtable_sync.account_mirror import resolve_airtable_account
+        self.assertEqual(resolve_airtable_account(pk=self.other_at.pk, name="Admin"), self.admin_at)
+        self.assertEqual(resolve_airtable_account(pk=self.other_at.pk, name="GoodInside"), self.other_at)
+        self.assertEqual(resolve_airtable_account(pk=self.other_at.pk), self.other_at)
+        self.assertEqual(resolve_airtable_account(name="admin"), self.admin_at)
+        self.assertIsNone(resolve_airtable_account(pk=99999, name="Nobody"))
+
+
+class AccountIdGuardTests(APITestCase):
+    """Guards around the two account id spaces (see AccountIdSpaceCollisionTests)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user("guard", password="pass", is_staff=True)
+        self.client.force_authenticate(user=self.user)
+        self.admin_at = AirtableAccount.objects.create(airtable_id="recADMIN", name="ADMIN")
+        self.other_at = AirtableAccount.objects.create(airtable_id="recGOOD", name="GoodInside")
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recNOPE")
+    def test_create_with_a_nonexistent_id_is_a_fixed_400_without_the_id(self, push):
+        resp = self.client.post(
+            "/api/v1/airtable/action-items/",
+            {"task": "T", "status": "Open", "priority": "Medium", "account": 987654},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("987654", str(resp.data))
+        push.assert_not_called()
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recIDONLY")
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_id_only_that_resolves_is_accepted(self, _m, _p):
+        resp = self.client.post(
+            "/api/v1/airtable/action-items/",
+            {"task": "T", "status": "Open", "priority": "Medium", "account": self.other_at.pk},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(AirtableActionItem.objects.get(airtable_id="recIDONLY").account_id, self.other_at.pk)
+
+    @patch("airtable_sync.views.get_table")
+    def test_fields_with_a_nonexistent_id_is_a_fixed_400_and_changes_nothing(self, mock_get_table):
+        mock_get_table.return_value = MagicMock()
+        item = AirtableActionItem.objects.create(airtable_id="recKEEP", task="T", account=self.other_at)
+        resp = self.client.patch(
+            f"/api/v1/airtable/action-items/{item.airtable_id}/fields/", {"account": 987654}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("987654", str(resp.data))
+        item.refresh_from_db()
+        self.assertEqual(item.account_id, self.other_at.pk)
+
+    @patch("airtable_sync.views.get_table")
+    @patch("airtable_sync.write_back.push_action_item_update", return_value=True)
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_generic_patch_name_wins_on_mismatch(self, _m, _p, mock_get_table):
+        item = AirtableActionItem.objects.create(airtable_id="recGEN", task="T", account=self.other_at)
+        resp = self.client.patch(
+            f"/api/v1/airtable/action-items/{item.pk}/",
+            {"account": self.other_at.pk, "account_name": "Admin"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        item.refresh_from_db()
+        self.assertEqual(item.account_id, self.admin_at.pk)
+
+    @patch("airtable_sync.write_back.push_action_item_update", return_value=True)
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_generic_patch_with_a_nonexistent_id_is_refused(self, _m, _p):
+        item = AirtableActionItem.objects.create(airtable_id="recGEN2", task="T", account=self.other_at)
+        resp = self.client.patch(f"/api/v1/airtable/action-items/{item.pk}/", {"account": 987654}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("987654", str(resp.data))
+        item.refresh_from_db()
+        self.assertEqual(item.account_id, self.other_at.pk)
+
+    def test_a_mismatch_override_is_logged_at_warning(self):
+        from airtable_sync.account_mirror import resolve_airtable_account
+        with self.assertLogs("airtable_sync.account_mirror", level="WARNING") as cm:
+            resolve_airtable_account(pk=self.other_at.pk, name="Admin")
+        self.assertIn("name won", cm.output[0])
+
+    def test_agreeing_id_and_name_do_not_log(self):
+        from airtable_sync.account_mirror import resolve_airtable_account
+        with self.assertNoLogs("airtable_sync.account_mirror", level="WARNING"):
+            resolve_airtable_account(pk=self.other_at.pk, name="goodinside")
+
+
+class SharedAdminAccountMembershipTests(APITestCase):
+    """The shared Airtable "Admin" row is every user's own workspace. No Django Account carries its
+    airtable_id, so the membership lookup must not be what decides (it 403'd everyone without the
+    staff data view once the name started winning over a misfiling id)."""
+
+    def setUp(self):
+        cache.clear()
+        from accounts.models import Account
+        from team.models import UserProfile
+        self.admin_at = AirtableAccount.objects.create(airtable_id="recOyHsTVIH3VgWTF", name="ADMIN")
+        self.good_at = AirtableAccount.objects.create(airtable_id="recGOOD", name="GoodInside")
+        self.other_at = AirtableAccount.objects.create(airtable_id="recSECRET", name="Secret Co")
+        Account.objects.create(company_name="Secret Co", airtable_id="recSECRET")  # nobody here is on it
+        self.basic = User.objects.create_user("basicu", password="pass")
+        self.staff_no_view = User.objects.create_user("staffu", password="pass", is_staff=True)
+        UserProfile.objects.update_or_create(user=self.staff_no_view, defaults={"staff_view_override": False})
+        self.staff_no_view.refresh_from_db()
+
+    def _users(self):
+        return [("basic", self.basic), ("staff-view-off", self.staff_no_view)]
+
+    @patch("airtable_sync.write_back.push_action_item_create")
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_create_on_admin_by_name_and_by_id_is_allowed_and_filed_under_ADMIN(self, _m, push):
+        n = 0
+        for label, user in self._users():
+            for form in ("name", "id", "colliding-id+name"):
+                n += 1
+                push.return_value = f"recAD{n}"
+                body = {"task": f"{label}-{form}", "status": "Open", "priority": "Medium"}
+                if form == "name":
+                    body["account_name"] = "Admin"
+                elif form == "id":
+                    body["account"] = self.admin_at.pk
+                else:
+                    body.update(account=self.good_at.pk, account_name="Admin")
+                self.client.force_authenticate(user=user)
+                resp = self.client.post("/api/v1/airtable/action-items/", body, format="json")
+                self.assertEqual(resp.status_code, 201, (label, form, resp.data))
+                self.assertEqual(AirtableActionItem.objects.get(airtable_id=f"recAD{n}").account_id, self.admin_at.pk)
+
+    @patch("airtable_sync.write_back.push_action_item_create", return_value="recNOPE")
+    def test_an_ordinary_account_the_user_is_not_on_is_still_403(self, push):
+        for label, user in self._users():
+            self.client.force_authenticate(user=user)
+            resp = self.client.post(
+                "/api/v1/airtable/action-items/",
+                {"task": "x", "status": "Open", "priority": "Medium", "account_name": "Secret Co"}, format="json",
+            )
+            self.assertEqual(resp.status_code, 403, label)
+        push.assert_not_called()
+
+    @patch("airtable_sync.views.get_table")
+    def test_reassign_onto_admin_and_not_onto_a_foreign_account(self, mock_get_table):
+        mock_get_table.return_value = MagicMock()
+        for label, user in self._users():
+            self.client.force_authenticate(user=user)
+            item = AirtableActionItem.objects.create(airtable_id=f"recR{label}", task="T", account=self.good_at)
+            resp = self.client.patch(
+                f"/api/v1/airtable/action-items/{item.airtable_id}/fields/",
+                {"account": self.good_at.pk, "account_name": "Admin"}, format="json",
+            )
+            self.assertEqual(resp.status_code, 200, (label, resp.data))
+            item.refresh_from_db()
+            self.assertEqual(item.account_id, self.admin_at.pk)
+
+    @patch("airtable_sync.write_back.push_action_item_update", return_value=True)
+    @patch("airtable_sync.sync.mirror_action_item_to_scheduler")
+    def test_generic_patch_onto_admin_allowed_foreign_refused(self, _m, _p):
+        for label, user in self._users():
+            self.client.force_authenticate(user=user)
+            item = AirtableActionItem.objects.create(airtable_id=f"recG{label}", task="T", account=self.good_at)
+            ok = self.client.patch(f"/api/v1/airtable/action-items/{item.pk}/",
+                                   {"account": self.admin_at.pk}, format="json")
+            self.assertEqual(ok.status_code, 200, (label, ok.data))
+            bad = self.client.patch(f"/api/v1/airtable/action-items/{item.pk}/",
+                                    {"account": self.other_at.pk}, format="json")
+            self.assertEqual(bad.status_code, 403, label)
+
+    def test_another_users_private_admin_items_stay_invisible(self):
+        mine = AirtableActionItem.objects.create(
+            airtable_id="recPRIV", task="private", account=self.admin_at, assignee_airtable_id="usrOTHER")
+        for label, user in self._users():
+            self.client.force_authenticate(user=user)
+            resp = self.client.get("/api/v1/airtable/action-items/")
+            rows = resp.data["results"] if isinstance(resp.data, dict) else resp.data
+            self.assertNotIn(mine.airtable_id, [r["airtable_id"] for r in rows], label)
+            self.assertEqual(self.client.get(f"/api/v1/airtable/action-items/{mine.pk}/").status_code, 404, label)
+
+    def test_only_the_admin_name_is_widened(self):
+        from airtable_sync.account_mirror import is_shared_admin_account
+        self.assertTrue(is_shared_admin_account(self.admin_at))
+        self.assertFalse(is_shared_admin_account(self.good_at))
+        self.assertFalse(is_shared_admin_account(None))
+        self.assertFalse(is_shared_admin_account(AirtableAccount(name="Admin Corp")))
+
+
 class AppCreatedAccountLinkingTests(APITestCase):
     """Regression: an account created in the app had an `airtable_id` but no
     AirtableAccount mirror until the next pull sync, so every attempt to attach an
@@ -2728,3 +2979,85 @@ class AddDependencyPrivateItemTests(AirtableActionItemVisibilityTests):
             {"waiting_on_id": self.admin_alice.pk}, format="json",
         )
         self.assertEqual(r.status_code, 200)
+
+
+class CategorizeAccountIdSpaceTests(APITestCase):
+    """POST /airtable/categorize/ reads `account_id` as an AirtableAccount pk, but the calendar's
+    picker mixes AirtableAccount and Django Account ids. A bare id must never decide the account
+    when the name says otherwise, and an account that exists nowhere must be refused, not saved
+    as "no account" (which would also wipe an existing link)."""
+
+    URL = "/api/v1/airtable/categorize/"
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(username="catspaceuser", password="{PASSWORD}")
+        self.client.force_authenticate(user=self.user)
+        self.goodinside = AirtableAccount.objects.create(airtable_id="recGOODI", name="GoodInside")
+        self.admin_row = AirtableAccount.objects.create(airtable_id="recADMINC", name="ADMIN")
+        self.acme = AirtableAccount.objects.create(airtable_id="recACMEC", name="Acme Corp")
+
+    def _post(self, **body):
+        return self.client.post(self.URL, {"event_uid": "evt-space-1", **body}, format="json")
+
+    def _link(self):
+        return CalendarEventAccountLink.objects.filter(calendar_event_uid="evt-space-1").first()
+
+    def test_a_colliding_django_id_with_the_right_name_files_under_the_name(self):
+        # Django Account 18 is "Admin"; AirtableAccount <goodinside.pk> is GoodInside. Same number.
+        with self.assertLogs("airtable_sync.account_mirror", level="WARNING") as logs:
+            resp = self._post(account_id=self.goodinside.pk, account_name="Admin")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._link().account_id, self.admin_row.pk)
+        self.assertEqual(resp.json()["account"]["name"], "Admin")
+        self.assertTrue(any("mismatch" in m for m in logs.output))
+
+    def test_a_name_alone_files_the_account(self):
+        resp = self._post(account_id=None, account_name="Acme Corp")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._link().account_id, self.acme.pk)
+
+    def test_a_matching_id_and_name_is_accepted(self):
+        resp = self._post(account_id=self.acme.pk, account_name="acme corp")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._link().account_id, self.acme.pk)
+
+    def test_an_id_alone_still_resolves(self):
+        resp = self._post(account_id=self.acme.pk)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._link().account_id, self.acme.pk)
+
+    def test_a_nonexistent_id_with_no_name_is_refused_and_saves_nothing(self):
+        resp = self._post(account_id=999999)
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("999999", resp.content.decode())
+        self.assertIsNone(self._link())
+
+    def test_a_nonexistent_id_and_unknown_name_is_refused_and_does_not_wipe_an_existing_link(self):
+        CalendarEventAccountLink.objects.create(
+            calendar_event_uid="evt-space-1", account=self.acme, match_method="manual",
+        )
+        resp = self._post(account_id=999999, account_name="No Such Company")
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("No Such Company", resp.content.decode())
+        self.assertEqual(self._link().account_id, self.acme.pk)
+
+    def test_a_name_that_matches_nothing_is_refused_not_saved_as_no_account(self):
+        resp = self._post(account_name="No Such Company")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIsNone(self._link())
+
+    def test_an_unlink_and_a_plain_category_still_work(self):
+        CalendarEventAccountLink.objects.create(
+            calendar_event_uid="evt-space-1", account=self.acme, match_method="manual",
+        )
+        resp = self._post(account_id=None)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(self._link().account_id)
+        resp = self._post(account_id=None, categorization="Internal")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._link().categorization, "Internal")
+
+    def test_unauthenticated_is_refused(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self._post(account_name="Acme Corp").status_code, 401)

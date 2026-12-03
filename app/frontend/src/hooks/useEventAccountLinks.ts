@@ -53,7 +53,7 @@ export function useEventAccountLinks(): UseEventAccountLinksResult {
     setLastLinkedEventName(evTitle);
     setTimeout(() => setLastLinkedEventName(null), 2500);
     try {
-      await airtableApi.categorizeEvent({ event_uid: uid, account_id: accountId });
+      await airtableApi.categorizeEvent({ event_uid: uid, account_id: accountId, account_name: accountName });
       setMeetingDetailReloadTrigger((n) => n + 1);
       addLog({
         category: "calendar",

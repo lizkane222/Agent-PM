@@ -234,7 +234,7 @@ export const CanvasNodeSchema: z.ZodType<{
     // SECURITY: for RichText nodes, props.html is untrusted user content.
     // Consumers MUST sanitize props.html before rendering (e.g. DOMPurify.sanitize).
     // The core package stores it as-is; sanitization belongs in the rendering surface.
-    props: z.record(z.unknown()),
+    props: z.record(z.string(), z.unknown()),
     children: z.array(CanvasNodeSchema),
   })
 );
@@ -278,7 +278,7 @@ export const LogEntrySchema = z.object({
     .array(z.object({ label: z.string(), url: z.string() }))
     .optional(),
   resource: LogResourceSchema.optional(),
-  restoreData: z.record(z.unknown()).optional(),
+  restoreData: z.record(z.string(), z.unknown()).optional(),
 });
 
 // ── Pagination ────────────────────────────────────────────────────────────────

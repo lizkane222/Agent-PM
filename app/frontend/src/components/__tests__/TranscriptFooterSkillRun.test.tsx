@@ -13,13 +13,14 @@ vi.mock("@twilio/voice-sdk", () => ({ Device: class {}, Call: class {} }));
 vi.mock("../VoiceButton", () => ({ default: () => null }));
 
 import TranscriptFooter from "../TranscriptFooter";
+import { storeTokens } from "../../lib/auth";
 
 const SEND = "/api/v1/agents/sessions/send/";
 let bodies: Record<string, unknown>[];
 
 beforeEach(() => {
   bodies = [];
-  localStorage.setItem("agentpm_access", "jwt-abc");
+  storeTokens({ access: "jwt-abc" });
   Element.prototype.scrollIntoView = vi.fn();
   server.use(http.post(SEND, async ({ request }) => {
     bodies.push((await request.json()) as Record<string, unknown>);

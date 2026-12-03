@@ -169,7 +169,8 @@ class TwilioSignatureRequiredMixin:
             logger.error("TWILIO_AUTH_TOKEN not configured — rejecting webhook")
             return HttpResponse("Service Unavailable", status=503)
         validator = RequestValidator(settings.TWILIO_AUTH_TOKEN)
-        url = request.build_absolute_uri()
+        from core.public_url import absolute_url
+        url = absolute_url(request)
         sig = request.META.get("HTTP_X_TWILIO_SIGNATURE", "")
         post_data = request.POST.dict() if request.method == "POST" else {}
         if not validator.validate(url, post_data, sig):

@@ -135,7 +135,7 @@ export default function ArtifactPicker({
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-xs hover:bg-gray-50 text-left truncate disabled:opacity-40"
               >
                 <span className="shrink-0">
-                  <ArtifactIconImg entry={iconEntry} size={14} />
+                  <ArtifactIconImg entry={iconEntry} size={14} url={a.artifact_type === "link" ? a.url : null} />
                 </span>
                 <span className="truncate text-[var(--twilio-navy)]">{a.name}</span>
               </button>

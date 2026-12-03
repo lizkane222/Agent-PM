@@ -27,8 +27,8 @@ from .serializers import (
     ManualCategorizationSerializer,
     EventContextSerializer,
 )
-from .account_mirror import resolve_airtable_account
-from .matching import match_event_to_account, set_manual_categorization
+from .account_mirror import UNKNOWN_ACCOUNT_MESSAGE, has_account_input, is_shared_admin_account, resolve_airtable_account
+from .matching import UnknownAccountError, match_event_to_account, set_manual_categorization
 from .sync import sync_all
 from .airtable_client import get_table, TABLE_ACTION_ITEMS
 from . import write_back
@@ -568,6 +568,8 @@ class AirtableActionItemViewSet(viewsets.ModelViewSet):
         user = self.request.user
         if _staff_sees_all(user):
             return
+        if is_shared_admin_account(target_account):
+            return  # every user's own Admin workspace; deliberately the only widening
         from accounts.models import Account
         allowed = Account.objects.filter(
             Q(airtable_id=target_account.airtable_id) & (
@@ -581,8 +583,10 @@ class AirtableActionItemViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         # Resolve account FK from account_name if the integer id wasn't sent
         data = request.data.copy()
-        if not data.get("account") and (data.get("account_name") or "").strip():
-            acct = resolve_airtable_account(name=data["account_name"])
+        if (data.get("account_name") or "").strip():
+            # Both id and name: reconcile them (the name wins on a mismatch — see
+            # resolve_airtable_account), instead of trusting an id that may belong to another id space.
+            acct = resolve_airtable_account(pk=data.get("account"), name=data["account_name"])
             if acct is None:
                 # Saving it unlinked would silently drop the account the user picked.
                 return Response(
@@ -590,6 +594,12 @@ class AirtableActionItemViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             data["account"] = acct.pk
+        elif has_account_input(data.get("account")):
+            # Id only (cannot be cross-checked): accept it if it resolves, else a fixed 400 that
+            # does not echo the id (the serializer's own message would).
+            acct = resolve_airtable_account(pk=data.get("account"))
+            if acct is None:
+                return Response({"error": UNKNOWN_ACCOUNT_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
 
@@ -632,6 +642,26 @@ class AirtableActionItemViewSet(viewsets.ModelViewSet):
         # fails. The membership check is still applied here as defence-in-depth
         # in case a future code path routes through DRF's default perform_create.
         self._require_account_membership(serializer.validated_data.get("account"))
+
+    def update(self, request, *args, **kwargs):
+        # The generic PUT/PATCH accepts `account` as a bare AirtableAccount pk. Reconcile it with
+        # an `account_name` hint the same way create and /fields/ do, and refuse an unknown id with
+        # a fixed message instead of the serializer's id-echoing one.
+        raw = request.data.get("account") if hasattr(request.data, "get") else None
+        name_hint = ((request.data.get("account_name") if hasattr(request.data, "get") else "") or "").strip()
+        if has_account_input(raw):
+            data = request.data.copy()
+            acct = resolve_airtable_account(pk=raw, name=name_hint)
+            if acct is None:
+                return Response({"error": UNKNOWN_ACCOUNT_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+            data["account"] = acct.pk
+            partial = kwargs.pop("partial", False)
+            instance = self.get_object()
+            serializer = self.get_serializer(instance, data=data, partial=partial)
+            serializer.is_valid(raise_exception=True)
+            self.perform_update(serializer)
+            return Response(serializer.data)
+        return super().update(request, *args, **kwargs)
 
     def perform_update(self, serializer):
         # Block re-parenting an action item to an AirtableAccount whose linked
@@ -920,13 +950,17 @@ def categorize_event(request):
     ser.is_valid(raise_exception=True)
     d = ser.validated_data
 
-    link = set_manual_categorization(
-        event_uid=d["event_uid"],
-        account_id=d.get("account_id"),
-        categorization=d.get("categorization", ""),
-        account_name=d.get("account_name", ""),
-        apply_to_future=d.get("update_subsequent", False),
-    )
+    try:
+        link = set_manual_categorization(
+            event_uid=d["event_uid"],
+            account_id=d.get("account_id"),
+            categorization=d.get("categorization", ""),
+            account_name=d.get("account_name", ""),
+            apply_to_future=d.get("update_subsequent", False),
+        )
+    except UnknownAccountError:
+        # Fixed message: it must not echo the id or name that was sent. Nothing was changed.
+        return Response({"error": UNKNOWN_ACCOUNT_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
 
     account = link.account
     # Recurring meetings: copy the account to the other instances, only when the user switched
@@ -1087,7 +1121,7 @@ def update_action_item_fields(request, airtable_id):
             if acct is None:
                 logger.warning("update_action_item_fields: unknown account pk=%s name=%s", raw, name_hint)
                 return Response(
-                    {"error": f"Unknown account \"{name_hint or raw}\" — nothing was saved."},
+                    {"error": UNKNOWN_ACCOUNT_MESSAGE},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             item.account = acct

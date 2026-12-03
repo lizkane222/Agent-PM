@@ -77,14 +77,22 @@ VOICE_SYSTEM_PROMPT_BASE = (
     "stop. Do not call that tool again; the system runs it for you once they agree.\n"
     "\n"
     "MEETINGS WITH OTHER PEOPLE — to set up a meeting with a colleague: use find_person if "
-    "you are unsure who they mean, then get_colleague_availability to see their busy time and "
-    "the free slots you share, offer one or two of those times, and once the caller picks a "
+    "you are unsure who they mean, then get_colleague_availability to get the free slots you share "
+    "(their busy times are shown to the caller, never to you), offer one or two of those times, and once the caller picks a "
     "time create the event with create_calendar_event and then invite them with "
     "invite_to_meeting using the id it returns. You CAN see a colleague's availability, so "
-    "never say you cannot access their calendar. You only ever see when they are busy, never "
-    "what their meetings are, and you must not guess or say what they are. If a name could be "
+    "never say you cannot access their calendar. You never see their busy times, only the "
+    "free slots, and never what their meetings are, and you must not guess or say what they are. If a name could be "
     "more than one person, ask which one before doing anything. If the availability result is "
     "partial, say you could not read someone's calendar and do not claim they are free.\n"
+    "\n"
+    "PRIVATE DATA — customer and people data (contact details, email addresses, notes, "
+    "meeting summaries) is never shown to you. A tool that finds it returns a private_result "
+    "handle with a row count; the system tells the caller where it went. Do not guess at it or "
+    "claim to have seen it. To count, filter, join or export it use transform_private_result and "
+    "export_private_result; to have the system read a few rows aloud use read_private_result_aloud. "
+    "Only if the task truly needs you to read the text, call send_private_result_to_claude, which "
+    "the system confirms with the caller first.\n"
     "\n"
     "SPOKEN NUMBERS — read phone numbers back digit by digit in small groups so the "
     "caller can check them.\n"
@@ -127,7 +135,7 @@ FILLERS = ("One moment.", "Still working on that.", "Almost there.")
 TOOL_TIMEOUT_MESSAGE = "Tool timed out; tell the user you couldn't reach that system."
 TOOL_ERROR_MESSAGE = "Tool failed; tell the user you couldn't complete that and stop."
 
-EventKind = Literal["speak", "end_utterance", "tool_started", "tool_finished", "usage"]
+EventKind = Literal["speak", "end_utterance", "tool_started", "tool_finished", "usage", "private_result", "server_speak"]
 
 
 @dataclass
@@ -257,8 +265,15 @@ class VoiceAgent:
         skill_inventory: str = "",
         tz_name: str = "UTC",
         active_workflow: dict | None = None,
+        session_id: int | None = None,
     ) -> None:
         self._user = user
+        # The AgentSession of this call: a private result a tool creates is filed under it, so it shows as
+        # a card in the Sessions UI. Voice never speaks or shows the rows to the model.
+        self._session_id = session_id
+        # Events produced while tools ran (a private result's spoken line, text the server reads aloud),
+        # delivered by run_turn between utterances. Never added to the model's message history.
+        self._pending_events: list[VoiceEvent] = []
         # Short-leash client: a mid-call 429 must fail fast to a spoken apology, not
         # sit in up to a minute of silence while the SDK backs off.
         self._client = client if client is not None else build_async_client(voice=True)
@@ -389,6 +404,11 @@ class VoiceAgent:
                     tool_name=record.tool_name,
                     payload={"status": record.status, "duration_ms": record.duration_ms},
                 )
+            # Spoken by the server straight to TTS (customer data never goes through Claude), each as its
+            # own terminated utterance so TTS flushes before the model's next round.
+            pending, self._pending_events = self._pending_events, []
+            for event in pending:
+                yield event
 
             messages.append({"role": "assistant", "content": content})
             messages.append({"role": "user", "content": results})
@@ -500,14 +520,19 @@ class VoiceAgent:
         timeout = min(per_tool, max(0.1, deadline - loop.time()))
 
         start = loop.time()
-        from agents.tool_policy import SkillScope, active_skill, active_skill_run
+        from agents import private_results
+        from agents.tool_policy import SkillScope, active_session_id, active_skill, active_skill_run, speech_sink
 
         scope_token = active_skill.set(self.skill_scope)
         run_token = active_skill_run.set(self.skill_run_id)
+        session_token = active_session_id.set(self._session_id)
+        spoken_by_server: list[str] = []
+        sink_token = speech_sink.set(spoken_by_server)
         try:
             result = await asyncio.wait_for(
                 mcp_server.dispatch(name, arguments, user=self._user), timeout=timeout
             )
+            self._queue_private_events(result, spoken_by_server)
             if name == "load_skill" and isinstance(result, dict) and result.get("instructions"):
                 self.skill_scope = SkillScope(
                     name=result.get("name", ""),
@@ -530,6 +555,8 @@ class VoiceAgent:
                                error_message=type(exc).__name__, duration_ms=duration),
             )
         finally:
+            speech_sink.reset(sink_token)
+            active_session_id.reset(session_token)
             active_skill_run.reset(run_token)
             active_skill.reset(scope_token)
 
@@ -538,10 +565,26 @@ class VoiceAgent:
         return (
             self._error_result(block, json.dumps(result, default=str)) if failed
             else self._text_result(block, json.dumps(result, default=str)),
-            ToolCallRecord(name, arguments, result=result, status="error" if failed else "success",
+            # ToolCall rows are stored: an approved private send's rows are replaced by a count.
+            ToolCallRecord(name, arguments, result=private_results.redact_for_log(result),
+                           status="error" if failed else "success",
                            error_message=result.get("error_code", "") if failed else "",
                            duration_ms=duration),
         )
+
+    def _queue_private_events(self, result: Any, spoken_by_server: list[str]) -> None:
+        """
+        Turn what a tool produced for the CALLER into events the consumer speaks itself: a one-line,
+        deterministic note that a private result exists (counts only), and any text a tool asked the
+        server to read aloud. Neither is ever added to the model's message history.
+        """
+        from agents import private_results
+
+        for handle in private_results.handles_in(result):
+            self._pending_events.append(VoiceEvent(
+                "private_result", text=private_results.spoken_line(handle), payload={"id": handle["id"]}))
+        for text in spoken_by_server:
+            self._pending_events.append(VoiceEvent("server_speak", text=text))
 
     @staticmethod
     def _text_result(block: Any, content: str) -> dict:
@@ -558,7 +601,7 @@ class VoiceAgent:
 
 
 async def dispatch_confirmed(
-    tool_name: str, arguments: dict, user, skill_run_id: str | None = None
+    tool_name: str, arguments: dict, user, skill_run_id: str | None = None, session_id: int | None = None
 ) -> tuple[Any, ToolCallRecord]:
     """
     Run a tool the caller confirmed out loud, bypassing the model entirely.
@@ -570,9 +613,11 @@ async def dispatch_confirmed(
     loop = asyncio.get_running_loop()
     start = loop.time()
     timeout = float(getattr(settings, "VOICE_TOOL_TIMEOUT_SECONDS", 8))
-    from agents.tool_policy import active_skill_run
+    from agents import private_results
+    from agents.tool_policy import active_session_id, active_skill_run
 
     run_token = active_skill_run.set(skill_run_id)
+    session_token = active_session_id.set(session_id)
     try:
         # confirmed=True: the caller has just said yes (or pressed 1) to these exact
         # arguments, which is voice's equivalent of chat's confirmation token.
@@ -587,8 +632,12 @@ async def dispatch_confirmed(
             error_message=type(exc).__name__, duration_ms=duration,
         )
     finally:
+        active_session_id.reset(session_token)
         active_skill_run.reset(run_token)
     duration = int((loop.time() - start) * 1000)
     return result, ToolCallRecord(
-        tool_name, arguments, result=result, status="success", duration_ms=duration
+        # Stored in ToolCall: approved private rows are replaced by a count (the live result still goes
+        # to the model, which the caller just approved).
+        tool_name, arguments, result=private_results.redact_for_log(result), status="success",
+        duration_ms=duration,
     )

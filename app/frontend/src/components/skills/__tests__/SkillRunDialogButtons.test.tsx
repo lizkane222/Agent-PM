@@ -156,3 +156,43 @@ describe("SkillRunDialog — says what went wrong", () => {
     expect(describeLaunchError(new Error("boom"))).toBe("Couldn't run this skill (boom).");
   });
 });
+
+describe("SkillRunDialog — customer data kept out of Claude", () => {
+  const sets = [{ id: "p1", title: "Siemens contacts", row_count: 14, kind: "contacts" }, { id: "p2", title: "Team", row_count: 3, kind: "people" }];
+
+  it("says how many data sets are kept out of Claude and keeps the dialog open", async () => {
+    server.use(http.post("/api/v1/skills/agent-skills/1/run/", () => HttpResponse.json(mockRunResult({ private_results: sets }))));
+    let closed = false;
+    render(<SkillRunDialog skill={skill()} mode="run" onClose={() => { closed = true; }} />);
+    const d = await screen.findByRole("dialog");
+    await within(d).findByRole("checkbox", { name: "Acme Corp" });
+    pick(d);
+    fireEvent.click(within(d).getByRole("button", { name: "Run skill" }));
+    const note = await within(d).findByTestId("private-sets-note");
+    expect(note).toHaveTextContent("2 customer/people data sets are kept out of Claude. If the skill needs Claude to read them you'll be asked.");
+    expect(closed).toBe(false);
+    expect(injected).toHaveLength(1);
+    expect(within(d).queryByRole("button", { name: "Run skill" })).toBeNull();
+    expect(within(d).getByText("Close")).toBeInTheDocument();
+  });
+
+  it("uses the singular for one set, and the voice launch shows it too", async () => {
+    server.use(http.post("/api/v1/skills/agent-skills/1/voice-start/", () => HttpResponse.json({ key: "K", script: "", warnings: [], private_results: [sets[0]] })));
+    const d = await openDialog("voice");
+    pick(d);
+    fireEvent.click(within(d).getByRole("button", { name: "Start voice session" }));
+    expect(await within(d).findByTestId("private-sets-note")).toHaveTextContent("1 customer/people data set is kept out of Claude. If the skill needs Claude to read it you'll be asked.");
+  });
+
+  it("shows nothing and closes as before when the server sends no private_results", async () => {
+    let closed = false;
+    render(<SkillRunDialog skill={skill()} mode="run" onClose={() => { closed = true; }} />);
+    const d = await screen.findByRole("dialog");
+    await within(d).findByRole("checkbox", { name: "Acme Corp" });
+    server.use(http.post("/api/v1/skills/agent-skills/1/run/", () => HttpResponse.json(mockRunResult())));
+    pick(d);
+    fireEvent.click(within(d).getByRole("button", { name: "Run skill" }));
+    await waitFor(() => expect(closed).toBe(true));
+    expect(screen.queryByTestId("private-sets-note")).toBeNull();
+  });
+});

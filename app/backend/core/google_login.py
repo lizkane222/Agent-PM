@@ -13,11 +13,12 @@ purpose-built OpenID Connect flow that ends by issuing the same tokens ``/auth/t
 
 Every failure sends the browser back to ``/login?error=<code>`` with a fixed code. Google's error text,
 the token and the exception never reach the browser (they are logged server-side).
-The tokens go in the URL *fragment*, which browsers do not send to servers or put in logs.
+No token is put in the URL: the refresh token is set as an HttpOnly cookie (core/auth_cookie.py).
 """
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import secrets
@@ -32,6 +33,8 @@ from rest_framework.decorators import api_view, authentication_classes, permissi
 from rest_framework.permissions import AllowAny
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
+
+from core.auth_cookie import set_refresh_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,12 @@ def _fail(code: str):
     return response
 
 
+def _state_cookie(state: str) -> str:
+    """One cookie per sign-in attempt. Several windows share one cookie jar, and a single shared name
+    meant the last window to start overwrote the others' state, so their callbacks read "took too long"."""
+    return f"{COOKIE}_{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+
+
 @api_view(["GET"])
 @authentication_classes([])
 @permission_classes([AllowAny])
@@ -85,7 +94,7 @@ def start(request):
     }
     response = HttpResponseRedirect(f"{AUTH_URL}?{urlencode(params)}")
     response.set_cookie(
-        COOKIE, signing.dumps({"s": state, "n": nonce}, salt=COOKIE),
+        _state_cookie(state), signing.dumps({"s": state, "n": nonce}, salt=COOKIE),
         max_age=COOKIE_MAX_AGE, httponly=True, samesite="Lax",
         secure=not settings.DEBUG,
     )
@@ -139,6 +148,15 @@ def _user_for(claims):
 @permission_classes([AllowAny])
 @throttle_classes([GoogleLoginThrottle])
 def callback(request):
+    response = _callback(request)
+    # A state is single-use whatever the outcome: always expire this attempt's cookie so it cannot be replayed.
+    state = request.GET.get("state", "")
+    if state:
+        response.delete_cookie(_state_cookie(state))
+    return response
+
+
+def _callback(request):
     if not enabled():
         return _fail("not_configured")
     if request.GET.get("error"):
@@ -146,7 +164,8 @@ def callback(request):
         return _fail("cancelled")
 
     try:
-        saved = signing.loads(request.COOKIES.get(COOKIE, ""), salt=COOKIE, max_age=COOKIE_MAX_AGE)
+        wanted = request.GET.get("state", "")
+        saved = signing.loads(request.COOKIES.get(_state_cookie(wanted), ""), salt=COOKIE, max_age=COOKIE_MAX_AGE)
     except signing.BadSignature:
         return _fail("session_expired")
     if not hmac.compare_digest(str(saved.get("s", "")), request.GET.get("state", "")) or not request.GET.get("code"):
@@ -174,9 +193,10 @@ def callback(request):
         return _fail("no_account")
 
     refresh = RefreshToken.for_user(user)
-    response = HttpResponseRedirect(
-        f"{_frontend()}/auth/callback#" + urlencode({"access": str(refresh.access_token), "refresh": str(refresh)})
-    )
+    # No token in the URL at all: the refresh token rides an HttpOnly cookie and the SPA exchanges it for
+    # an in-memory access token by calling /auth/token/refresh/.
+    response = HttpResponseRedirect(f"{_frontend()}/auth/callback")
+    set_refresh_cookie(response, str(refresh))
     response.delete_cookie(COOKIE)
     logger.info("Google login: signed in user %s", user.pk)
     return response

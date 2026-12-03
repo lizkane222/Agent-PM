@@ -127,13 +127,43 @@ export function getAutoIconKey(url: string): string {
   return "link";
 }
 
+/**
+ * The icon of the site a link points at: `<origin>/favicon.ico`, fetched from the site itself.
+ * Not a third-party favicon service — these links can be internal hostnames, which must not be
+ * sent to anyone but the site. When the site has none (or needs a login), `onFail` runs and the
+ * caller shows its generic 🔗.
+ */
+export function OwnSiteIcon({ url, size, onFail }: { url: string; size: number; onFail: () => void }) {
+  const host = hostOf(url);
+  let origin: string | null = null;
+  try { origin = new URL(url).origin; } catch { /* hostOf already vetted */ }
+  if (!host || !origin) return null;
+  return (
+    <img
+      src={`${origin}/favicon.ico`}
+      alt={host}
+      data-testid="own-site-icon"
+      width={size}
+      height={size}
+      onError={onFail}
+      style={{ borderRadius: 3, objectFit: "contain", display: "block", flexShrink: 0 }}
+    />
+  );
+}
+
 export function ArtifactIconImg({
-  entry, size, onError,
+  entry, size, onError, url,
 }: {
   entry: ArtifactIconEntry;
   size: number;
   onError?: () => void;
+  /** The link this icon stands for. With the generic "link" entry, the site's own favicon is shown. */
+  url?: string | null;
 }) {
+  const [siteFailed, setSiteFailed] = useState(false);
+  if (entry.key === "link" && url && hostOf(url) && !siteFailed) {
+    return <OwnSiteIcon url={url} size={size} onFail={() => setSiteFailed(true)} />;
+  }
   if (entry.faviconDomain) {
     return (
       <img
@@ -197,13 +227,11 @@ export function ArtifactIcon({
 
   if (artifactType === "link") {
     const resolvedKey = (iconKey && iconKey !== "") ? iconKey : getAutoIconKey(url ?? "");
-    // "link" means nothing was recognised or chosen: fall back to the site's own favicon.
-    const host = resolvedKey === "link" ? hostOf(url) : null;
-    const entry: ArtifactIconEntry = host
-      ? { key: "favicon", label: host, faviconDomain: host }
-      : (CATALOG_BY_KEY[resolvedKey] ?? CATALOG_BY_KEY["link"]);
+    // "link" means nothing was recognised or chosen: use the site's own favicon.
+    const own = resolvedKey === "link" && hostOf(url) ? url : null;
     if (!imgFailed) {
-      return <ArtifactIconImg entry={entry} size={size} onError={() => setImgFailed(true)} />;
+      if (own) return <OwnSiteIcon url={own} size={size} onFail={() => setImgFailed(true)} />;
+      return <ArtifactIconImg entry={CATALOG_BY_KEY[resolvedKey] ?? CATALOG_BY_KEY["link"]} size={size} onError={() => setImgFailed(true)} />;
     }
     return <span style={{ fontSize: size, lineHeight: 1 }}>🔗</span>;
   }

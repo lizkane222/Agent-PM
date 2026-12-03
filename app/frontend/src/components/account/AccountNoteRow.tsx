@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AccountNote, AirtableActionItem, TeamMember } from "../../types";
 import { accountsApi, airtableApi, schedulerApi, searchApi } from "../../lib/api";
+import { airtableAccountPayload } from "../../lib/accountIds";
 import { renderNoteInline, handleLinkPaste } from "../../lib/noteHelpers";
 import { useCurrentUser } from "../../context/CurrentUserContext";
 import { useRightClickComment } from "../comments/CommentContext";
@@ -191,8 +192,7 @@ export function AccountNoteRow({
       status: "Open",
       priority: aiPriority,
       due_date: aiDue || null,
-      account: airtableAccountId ?? undefined,
-      account_name: accountName,
+      ...airtableAccountPayload(airtableAccountId, accountName),
       assignee_name: assigneeName,
       assignee_airtable_id: assigneeId,
     } as Parameters<typeof airtableApi.createActionItem>[0])

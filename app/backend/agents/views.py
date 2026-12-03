@@ -14,6 +14,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 from core.llm import GatewayCredentialError
 from django.db.models import Q, Sum
+from django.utils import timezone
 from django.http import HttpResponse, StreamingHttpResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -23,9 +24,9 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 
-from . import token_budget
+from . import private_results, token_budget
 from .agent import AgentOrchestrator
-from .models import AgentMessage, AgentSession
+from .models import AgentMessage, AgentSession, StoredPrivateResult
 from .serializers import (
     AgentMessageInputSerializer,
     AgentMessageSerializer,
@@ -141,6 +142,21 @@ def classify_agent_error(exc: BaseException, ref: str) -> str:
             f"(ref {ref})]"
         )
     return f"[Unexpected agent error — check server logs. (ref {ref})]"
+
+
+def _private_result_frame(rec) -> bytes:
+    """
+    The stream frame that carries a private result to the USER: ``\\x00PRIVATE_RESULT:{json}\\x00``, the same
+    framing as TOKEN_USAGE. Customer and people data reaches the browser this way (and over REST) and never
+    reaches the model. The JSON shape is ``private_results.frame``: id, title, source_tool, columns, rows
+    (up to PRIVATE_RESULT_INLINE_ROWS, else [] with truncated=true), row_count, truncated, created_at, expires_at.
+    """
+    return f"\x00PRIVATE_RESULT:{json.dumps(private_results.frame(rec))}\x00".encode()
+
+
+def _no_store(response):
+    response["Cache-Control"] = "no-store"
+    return response
 
 
 class AgentSessionViewSet(viewsets.ModelViewSet):
@@ -360,6 +376,19 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
             "by_session": by_session,
         })
 
+    @action(detail=True, methods=["get"], url_path="private-results")
+    def private_results(self, request, pk=None):
+        """
+        GET /agents/sessions/<id>/private-results/ — the caller's own private results in this session, so a
+        reloaded conversation shows its cards. Owner only: someone a session was shared with sees nothing of
+        another person's results.
+        """
+        session = self.get_object()
+        now = timezone.now()
+        recs = (StoredPrivateResult.objects
+                .filter(session=session, user=request.user, expires_at__gt=now).order_by("created_at"))
+        return _no_store(Response({"results": [private_results.frame(r) for r in recs]}))
+
     # `agent_stream` (30/min) was defined in DEFAULT_THROTTLE_RATES but never attached to
     # anything, so one POST here — which can run up to 11 model calls and dozens of tool
     # calls — counted only against the generic 200/min budget. Scoped on top of the
@@ -412,6 +441,20 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
             for msg in all_messages[:-1]
             if msg.role in ("user", "assistant")
         ]
+        # The history is text only, so a later turn would not know a private result exists (or its id) and
+        # could not transform or export it. Each assistant turn carries a one-line HANDLE for the results it
+        # produced: title, row count and column labels, never a value.
+        handles_by_message: dict[int, list[str]] = {}
+        for rec in StoredPrivateResult.objects.filter(
+            session=session, user=request.user, message__isnull=False, expires_at__gt=timezone.now(),
+        ).order_by("created_at"):
+            handles_by_message.setdefault(rec.message_id, []).append(
+                f'private result {rec.pk} "{rec.title}" ({rec.row_count} rows; columns: '
+                + ", ".join(c["label"] for c in rec.columns) + ")")
+        for turn, msg in zip(raw_history, [m for m in all_messages[:-1] if m.role in ("user", "assistant")]):
+            if msg.role == "assistant" and msg.pk in handles_by_message:
+                turn["content"] += ("\n\n[Customer data shown to the user, not to you: "
+                                    + "; ".join(handles_by_message[msg.pk]) + "]")
         # Deduplicate consecutive same-role messages by merging their content.
         history: list[dict] = []
         for turn in raw_history:
@@ -434,11 +477,19 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
         # buffers the entire response before sending a single byte.
         async def _generate():
             orchestrator = AgentOrchestrator()
+            orchestrator.session_id = session.pk
             full_response_parts: list[str] = []
             token_usage: dict = {"input_tokens": 0, "output_tokens": 0}
             stream_failed = False
+            delivered_private_ids: list[str] = []
 
             try:
+                if claimed_run is not None:
+                    # A skill's private lookups (made when it was launched) join this conversation and are
+                    # shown to the user now. Their contents never go to the model.
+                    for rec in await sync_to_async(private_results.attach_run_to_session)(claimed_run.pk, session.pk):
+                        delivered_private_ids.append(str(rec.pk))
+                        yield _private_result_frame(rec)
                 async for item in orchestrator.run(user_message, history, user=request.user, **run_kwargs):
                     if isinstance(item, dict) and item.get("__token_usage__"):
                         token_usage["input_tokens"] = item["input_tokens"]
@@ -461,6 +512,17 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
                             "budget": turn_state.as_dict(),
                         })
                         yield f"\x00TOKEN_USAGE:{payload}\x00".encode()
+                    elif isinstance(item, dict) and item.get("__confirmation_required__"):
+                        # The UI shows "Send N <title> to Claude?" with Yes/No buttons that send ordinary chat
+                        # messages. Counts and labels only; no token travels through the browser.
+                        ask = {"tool": item["tool"], "private_send": {
+                            k: item["private_send"].get(k) for k in ("result_id", "title", "row_count", "columns", "total_rows")}}
+                        yield f"\x00CONFIRMATION_REQUIRED:{json.dumps(ask)}\x00".encode()
+                    elif isinstance(item, dict) and item.get("__private_result__"):
+                        rec = await sync_to_async(private_results.get_for_user)(request.user, item["id"])
+                        if rec is not None:
+                            delivered_private_ids.append(str(rec.pk))
+                            yield _private_result_frame(rec)
                     else:
                         full_response_parts.append(item)
                         yield item.encode()
@@ -479,11 +541,13 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
                     # We are on the event loop now, so the ORM write must be wrapped.
                     # Guarded because this also runs during aclose() on client disconnect.
                     try:
-                        await sync_to_async(AgentMessage.objects.create)(
+                        saved = await sync_to_async(AgentMessage.objects.create)(
                             session=session, role="assistant", content=full_text,
                             input_tokens=token_usage["input_tokens"],
                             output_tokens=token_usage["output_tokens"],
                         )
+                        if delivered_private_ids:
+                            await sync_to_async(private_results.attach_message)(delivered_private_ids, saved.pk)
                     except Exception:
                         logger.exception(
                             "Could not persist assistant message for session %s", session.pk
@@ -502,6 +566,47 @@ class AgentSessionViewSet(viewsets.ModelViewSet):
             content_type="text/event-stream",
             headers={"X-Session-Id": str(session.pk), "Cache-Control": "no-cache"},
         )
+
+
+class PrivateResultView(APIView):
+    """
+    GET /agents/private-results/<id>/    the full rows (up to the stored cap)
+    DELETE /agents/private-results/<id>/ forget this result now
+
+    Owner only, no admin widening. A result that is someone else's, expired, or never existed is the same 404.
+    ``Cache-Control: no-store``: this is customer and people data.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        rec = private_results.get_for_user(request.user, pk)
+        if rec is None:
+            return _no_store(Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND))
+        return _no_store(Response(private_results.detail(rec)))
+
+    def delete(self, request, pk):
+        rec = private_results.get_for_user(request.user, pk)
+        if rec is None:
+            return _no_store(Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND))
+        rec.delete()
+        return _no_store(Response(status=status.HTTP_204_NO_CONTENT))
+
+
+class PrivateResultExportView(APIView):
+    """GET /agents/private-results/<id>/export/?fmt=csv — a CSV attachment (formula-injection safe)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        if request.query_params.get("fmt", "csv") != "csv":
+            return _no_store(Response({"detail": "fmt must be csv."}, status=status.HTTP_400_BAD_REQUEST))
+        rec = private_results.get_for_user(request.user, pk)
+        if rec is None:
+            return _no_store(Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND))
+        response = HttpResponse(private_results.to_csv(rec), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="{private_results.csv_filename(rec)}"'
+        return _no_store(response)
 
 
 class AgentToolCatalogView(APIView):

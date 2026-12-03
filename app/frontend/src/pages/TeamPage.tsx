@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import TimezoneField from "../components/account/TimezoneField";
 import { parseEmailList } from "../lib/teamEmails";
 import { useSearchParams } from "react-router-dom";
 import axios from "axios";
@@ -612,6 +613,10 @@ function MemberModal({
                   <option key={m.id} value={m.id}>{m.full_name}</option>
                 ))}
             </select>
+          </div>
+          <div className="col-span-2" data-testid="member-timezone-field">
+            <label htmlFor="member-timezone" className="block text-sm font-medium text-[var(--twilio-navy)] mb-1">Time zone</label>
+            <TimezoneField inputId="member-timezone" value={form.timezone ?? ""} onChange={(z) => set("timezone", z)} />
           </div>
         </div>
 

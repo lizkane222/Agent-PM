@@ -245,6 +245,8 @@ export function ActionItemModal({
   // Portalled to <body>: a `transform` on any ancestor (e.g. CalendarPage's sliding
   // items sidebar) makes `position: fixed` resolve against that ancestor, which
   // squeezed the modal into the sidebar's width instead of centring it on the page.
+  // The panel has one fixed size from the first frame (it used to size to its content, so it opened
+  // small and grew as attachments, steps, activity and the editor loaded); the body scrolls.
   return createPortal(
     <div
       className="fixed inset-0 z-[9000] flex items-center justify-center bg-black/40"
@@ -253,7 +255,7 @@ export function ActionItemModal({
       <div
         data-testid="action-item-modal-panel"
         className="relative rounded-2xl shadow-2xl flex flex-col overflow-hidden"
-        style={{ background: "var(--surface-card)", width: "760px", maxWidth: "calc(100vw - 32px)", maxHeight: "calc(100vh - 48px)", borderLeft: `4px solid ${accent}` }}
+        style={{ background: "var(--surface-card)", width: "760px", maxWidth: "calc(100vw - 32px)", maxHeight: "820px", height: "calc(100vh - 48px)", borderLeft: `4px solid ${accent}` }}
         onClick={(e) => e.stopPropagation()}
         // The modal isn't a portal, so a drag/drop over it would otherwise bubble to the
         // kanban board's own drop zones underneath (handleKanbanDrop, handleNoteDropOnActions
@@ -555,7 +557,7 @@ export function ActionItemModal({
                     return (
                       <div key={a.id} className="flex items-center gap-2 text-xs bg-gray-50 rounded-lg px-3 py-1.5">
                         {iconEntry ? (
-                          <span className="shrink-0 flex items-center"><ArtifactIconImg entry={iconEntry} size={14} /></span>
+                          <span className="shrink-0 flex items-center"><ArtifactIconImg entry={iconEntry} size={14} url={href} /></span>
                         ) : (
                           <span className="shrink-0">📎</span>
                         )}

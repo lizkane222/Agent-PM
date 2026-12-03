@@ -95,7 +95,7 @@ describe("AccountDetailPage — select for email", () => {
   it("selects across both groups, dedupes, notes people without email, and copies", async () => {
     await renderPage();
     expect(screen.queryByTestId("email-select-panel")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Select for email" }));
+    fireEvent.click(screen.getByRole("button", { name: "Multi-select emails" }));
     expect(screen.getByTestId("email-select-panel")).toBeInTheDocument();
 
     fireEvent.click(await screen.findByTitle("Alice Smith"));
@@ -116,7 +116,7 @@ describe("AccountDetailPage — select for email", () => {
 
   it("clicking a chip in selection mode toggles it and does not open the side panel", async () => {
     await renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "Select for email" }));
+    fireEvent.click(screen.getByRole("button", { name: "Multi-select emails" }));
     fireEvent.click(screen.getByTitle("Ann Lee · Engineer"));
     expect(screen.queryByDisplayValue("Ann Lee")).not.toBeInTheDocument();
     expect(screen.getByTestId("email-select-list").textContent).toBe("ann@x.com");
@@ -124,9 +124,33 @@ describe("AccountDetailPage — select for email", () => {
     expect(screen.getByTestId("email-select-panel").textContent).toContain("0 emails selected");
   });
 
-  it("clicking Select for email again clears the selection and closes the panel", async () => {
+  it("the two buttons share one selection and each shows its own data; both on shows both", async () => {
     await renderPage();
-    const toggle = screen.getByRole("button", { name: "Select for email" });
+    const emails = screen.getByRole("button", { name: "Multi-select emails" });
+    const times = screen.getByRole("button", { name: "Multi-select available times" });
+    fireEvent.click(emails);
+    fireEvent.click(await screen.findByTitle("Ann Lee · Engineer"));
+    fireEvent.click(screen.getByTitle("Bo Chen · Engineer"));
+    expect(screen.getByTestId("email-select-list")).toBeInTheDocument();
+    expect(emails.getAttribute("aria-pressed")).toBe("true");
+    expect(times.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(times);                                  // both on: same picks, email data stays
+    expect(times.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("email-select-list").textContent).toContain("ann@x.com");
+
+    fireEvent.click(emails);                                 // emails off: picks persist, only times remain
+    expect(screen.queryByTestId("email-select-list")).not.toBeInTheDocument();
+    expect(screen.getByTestId("email-select-panel")).toBeInTheDocument();
+    expect(screen.getByTitle("Ann Lee · Engineer").getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(emails);                                 // back on: selection still there
+    expect(screen.getByTestId("email-select-list").textContent).toContain("ann@x.com");
+  });
+
+  it("clicking Multi-select emails again clears the selection and closes the panel", async () => {
+    await renderPage();
+    const toggle = screen.getByRole("button", { name: "Multi-select emails" });
     fireEvent.click(toggle);
     fireEvent.click(screen.getByTitle("Di Ames · Engineer"));
     fireEvent.click(toggle);

@@ -139,7 +139,7 @@ describe("AccountDetailPage — contact time zones", () => {
 
   it("shows the planner for selected people with zones; team members with no zone are listed as having none", async () => {
     await renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "Select for email" }));
+    fireEvent.click(screen.getByRole("button", { name: "Multi-select available times" }));
     expect(screen.queryByTestId("overlap-planner")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Cy Dunn · Engineer")); // no zone -> still nothing to plan
     expect(screen.queryByTestId("overlap-planner")).not.toBeInTheDocument();
@@ -155,7 +155,8 @@ describe("AccountDetailPage — contact time zones", () => {
     const none = within(planner).getByTestId("planner-no-timezone").textContent;
     expect(none).toContain("Cy Dunn");
     expect(none).toContain("Alice Smith");
-    // the existing email list is unchanged by the planner
+    // turning the email button on as well shows the email list for the same picks
+    fireEvent.click(screen.getByRole("button", { name: "Multi-select emails" }));
     expect(screen.getByTestId("email-select-list").textContent).toBe("alice@example.com, ann@x.com, di@x.com, cy@x.com");
   });
 });

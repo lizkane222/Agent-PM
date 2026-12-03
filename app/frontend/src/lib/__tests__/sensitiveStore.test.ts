@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../test/msw-server";
 import { sensitiveMarksResponse } from "../../test/handlers/sensitive";
@@ -21,7 +21,13 @@ describe("sensitiveStore", () => {
     requestSensitiveMarks("action_item", 2);
     requestSensitiveMarks("action_item", 2);
     requestSensitiveMarks("account_note", 9);
-    await wait();
+    // Wait for the requests and the cache fill, not a fixed delay: a loaded machine can take
+    // longer than any fixed number, and this test is about the request count.
+    await vi.waitFor(() => {
+      expect(urls).toHaveLength(2);
+      expect(getSensitiveMarks("action_item", 1)).toEqual([mark]);
+    }, { timeout: 5000 });
+    await wait(); // and let any stray extra request show up before counting
     expect(urls).toHaveLength(2);
     expect(urls.find((u) => u.includes("action_item"))).toMatch(/resource_ids=1(%2C|,)2/);
     expect(getSensitiveMarks("action_item", 1)).toEqual([mark]);

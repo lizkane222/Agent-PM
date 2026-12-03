@@ -14,6 +14,11 @@ import { useSlashSkills } from "../hooks/useSlashSkills";
 import { fmtBytes } from "twilio-agent-pm-shared";
 import VoiceButton, { type VoiceTurn } from "./VoiceButton";
 import { budgetBlockedMessage } from "../lib/tokenBudget";
+import { getAccessToken } from "../lib/auth";
+import PrivateResultCard from "./chat/PrivateResultCard";
+import PrivateSendPrompt, { type PrivateSendChoice } from "./chat/PrivateSendPrompt";
+import { readAgentStream } from "../lib/chatStream";
+import type { PrivateResult, PrivateSendRequest } from "../types/agents";
 import { CHAT_COUNT_SHOW_AT, CHAT_MESSAGE_MAX, sendFailureMessage, tooLongMessage } from "../lib/chatSend";
 
 interface AttachedFile {
@@ -53,6 +58,10 @@ interface TranscriptLine {
   role: "user" | "assistant";
   content: string;
   timestamp: Date;
+  /** Tables kept out of Claude. In memory only: never in `content`, storage or a later request. */
+  privateResults?: PrivateResult[];
+  privateSend?: PrivateSendRequest;
+  privateSendDecision?: PrivateSendChoice;
 }
 
 
@@ -130,10 +139,10 @@ export default function TranscriptFooter() {
   const slash = useSlashSkills({ value: input, onChange: setInput, inputRef });
 
   const addLine = useCallback(
-    (role: "user" | "assistant", content: string) => {
+    (role: "user" | "assistant", content: string, extras: Pick<TranscriptLine, "privateResults" | "privateSend"> = {}) => {
       setLines((prev) => [
         ...prev,
-        { role, content, timestamp: new Date() },
+        { role, content, timestamp: new Date(), ...extras },
       ]);
     },
     []
@@ -193,9 +202,12 @@ export default function TranscriptFooter() {
     return pending && message.trimStart().startsWith(pending.prefix) ? pending.id : undefined;
   };
 
-  const handleSend = useCallback(async () => {
-    const message = input.trim();
-    if (!message && attachments.length === 0) return;
+  /** `override` sends that text as-is (an answer to an approval prompt) and leaves the draft and attachments alone. */
+  const handleSend = useCallback(async (override?: string) => {
+    const isOverride = typeof override === "string";
+    const message = (isOverride ? override : input).trim();
+    const files = isOverride ? [] : attachments;
+    if (!message && files.length === 0) return;
     if (isSending) return;
 
     // On the skills page, extract keywords and filter the sidebar — then also send to agent
@@ -208,8 +220,8 @@ export default function TranscriptFooter() {
 
     // Build the full message including any file context
     let fullMessage = message;
-    if (attachments.length > 0) {
-      const fileContext = attachments.map((a) =>
+    if (files.length > 0) {
+      const fileContext = files.map((a) =>
         `--- File: ${a.name} (${fmtBytes(a.size)}) ---\n${a.content}`
       ).join("\n\n");
       fullMessage = message
@@ -224,17 +236,16 @@ export default function TranscriptFooter() {
       return;
     }
 
-    const sentAttachments = attachments;
+    const sentAttachments = files;
     const pendingRun = pendingSkillRunRef.current;
     let rejected = false;
-    setInput("");
-    setAttachments([]);
+    if (!isOverride) { setInput(""); setAttachments([]); }
     setIsSending(true);
-    addLine("user", message || `[${attachments.map((a) => a.name).join(", ")}]`);
+    addLine("user", message || `[${files.map((a) => a.name).join(", ")}]`);
 
     try {
       // Use fetch directly for streaming SSE response.
-      const token = localStorage.getItem("agentpm_access");
+      const token = getAccessToken();
       const baseUrl = import.meta.env["VITE_API_BASE_URL"] ?? "/api/v1";
       const response = await fetch(`${baseUrl}/agents/sessions/send/`, {
         method: "POST",
@@ -270,19 +281,15 @@ export default function TranscriptFooter() {
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body.");
 
-      const decoder = new TextDecoder();
-      let accumulated = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        accumulated += decoder.decode(value, { stream: true });
-      }
-
-      addLine("assistant", accumulated);
+      // Usage / private-table / approval frames come out of the text; the tables ride on the line only.
+      const reply = await readAgentStream(reader, { onUpdate: () => {} });
+      addLine("assistant", reply.content, {
+        ...(reply.cards.length ? { privateResults: reply.cards } : {}),
+        ...(reply.privateSend ? { privateSend: reply.privateSend } : {}),
+      });
     } catch (err) {
       addLine("assistant", `Error: ${err instanceof Error ? err.message : "Unknown error"}`);
-      if (rejected) {
+      if (rejected && !isOverride) {
         // Nothing reached the agent, so give the text back: it can be reviewed, trimmed and sent again.
         setInput(message);
         setAttachments(sentAttachments);
@@ -293,6 +300,12 @@ export default function TranscriptFooter() {
       setIsSending(false);
     }
   }, [input, isSending, addLine, isSkillsPage, attachments]);
+
+  /** The answer to "Send these records to Claude?": recorded on the prompt, then sent as the person's reply. */
+  const decidePrivateSend = useCallback((index: number, choice: PrivateSendChoice) => {
+    setLines((prev) => prev.map((l, i) => (i === index ? { ...l, privateSendDecision: choice } : l)));
+    void handleSend(choice === "send" ? "Yes, send those records to Claude." : "No, don't send those records to Claude.");
+  }, [handleSend]);
 
   // Runs once per injected prompt: handleSend is rebuilt with the new input, then fires here.
   useEffect(() => {
@@ -407,7 +420,18 @@ export default function TranscriptFooter() {
               <span className="shrink-0 font-medium w-20">
                 {line.role === "user" ? "You" : "Agent PM"}
               </span>
-              <span className="flex-1 whitespace-pre-wrap break-words">{line.content}</span>
+              <div className="flex-1 min-w-0 flex flex-col gap-2">
+                <span className="whitespace-pre-wrap break-words">{line.content}</span>
+                {line.privateResults?.map((r) => <PrivateResultCard key={r.id} result={r} />)}
+                {line.privateSend && (
+                  <PrivateSendPrompt
+                    request={line.privateSend}
+                    decision={line.privateSendDecision}
+                    disabled={isSending}
+                    onDecide={(c) => decidePrivateSend(i, c)}
+                  />
+                )}
+              </div>
             </div>
           ))}
           {isSending && (

@@ -9,6 +9,7 @@ import imageIconUrl from "../assets/icons/Image.svg";
 import statisticsIconUrl from "../assets/icons/Statistics.svg";
 import cloudUploadIconUrl from "../assets/icons/Cloud Upload.svg";
 import { accountsApi, airtableApi, teamApi, skillsApi, schedulerApi, integrationsApi, searchApi } from "../lib/api";
+import { airtableAccountPayload } from "../lib/accountIds";
 import type { GmailThread, MeetingNotesSource, SearchResult } from "../lib/api";
 import TimezoneField, { ContactLocalTime } from "../components/account/TimezoneField";
 import TeamMemberTimezone from "../components/account/TeamMemberTimezone";
@@ -80,6 +81,7 @@ import PinnedSkillsSection from "../components/skills/PinnedSkillsSection";
 import { toLocalDatetimeValue } from "../lib/datetimeLocal";
 import SensitiveText from "../components/shared/SensitiveText";
 import type { SensitiveResourceType } from "../types/sensitive";
+import { getAccessToken } from "../lib/auth";
 
 // ── Edit Modal ────────────────────────────────────────────────────────────────
 
@@ -1079,8 +1081,7 @@ function NoteActionTooltip({ kind, noteText, eventId, accountName, airtableAccou
     if (kind === "action") {
       const { data } = await airtableApi.createActionItem({
         task: stripped, status: "Open", priority, due_date: due || null,
-        account: airtableAccountId ?? undefined,
-        account_name: accountName ?? undefined,
+        ...airtableAccountPayload(airtableAccountId, accountName),
         assignee_name: assignee?.full_name || currentUser?.display_name || "",
         assignee_airtable_id: assignee ? String(assignee.id) : currentUser?.airtable_collaborator_id || "",
       } as Parameters<typeof airtableApi.createActionItem>[0]);
@@ -3863,8 +3864,7 @@ function AccountNoteRow({
       status: "Open",
       priority: aiPriority,
       due_date: aiDue || null,
-      account: airtableAccountId ?? undefined,
-      account_name: accountName,
+      ...airtableAccountPayload(airtableAccountId, accountName),
       assignee_name: assigneeName,
       assignee_airtable_id: assigneeId,
     } as Parameters<typeof airtableApi.createActionItem>[0])
@@ -4442,6 +4442,10 @@ export default function AccountDetailPage() {
   const [selectedContact, setSelectedContact] = useState<CustomerContact | null>(null);
   const [addingContact, setAddingContact] = useState(false);
   const [emailSelectMode, setEmailSelectMode] = useState(false);
+  // Multi-select available times: the planner's free slots become pickable. It lives in the same
+  // panel as the email picker, so turning it on opens that panel too.
+  const [timeSelectMode, setTimeSelectMode] = useState(false);
+  const selectMode = emailSelectMode || timeSelectMode;   // picking people is on while either button is
   const contactGroups = useMemo(() => groupContactsByTeam(contacts), [contacts]);
   const { ref: teamLayoutRef, layout: teamLayout } = useTeamLayout(contactGroups.length, 8, [contacts]);
   const [emailPicks, setEmailPicks] = useState<Set<string>>(new Set());
@@ -5046,7 +5050,7 @@ export default function AccountDetailPage() {
     <div ref={pageRef} className="relative h-full overflow-hidden flex">
 
       {/* ── Left: Account Details sidebar ──────────────────────────────────── */}
-      <div data-testid="left-sidebar" className={`${leftCollapsed ? "w-9" : "w-64"} relative shrink-0 flex flex-col overflow-y-auto transition-[width] duration-150`} style={{ background: "var(--surface, #fff)", borderRight: "1px solid var(--border, rgba(0,0,0,0.08))", fontFamily: "var(--font-base)" }}>
+      <div data-testid="left-sidebar" className={`${leftCollapsed ? "w-9" : "w-64 max-w-[22vw] min-w-[200px]"} relative shrink-0 flex flex-col overflow-y-auto transition-[width] duration-150`} style={{ background: "var(--surface, #fff)", borderRight: "1px solid var(--border, rgba(0,0,0,0.08))", fontFamily: "var(--font-base)" }}>
         <button
           type="button"
           onClick={() => sectionCollapse.toggle(SECTION_IDS.leftSidebar)}
@@ -5251,7 +5255,7 @@ export default function AccountDetailPage() {
       </div>
 
       {/* ── Main content ───────────────────────────────────────────────────── */}
-      <div className="flex-1 overflow-y-auto px-6 py-6 space-y-5">
+      <div className="flex-1 min-w-0 overflow-y-auto px-4 py-6 space-y-5">
 
         <CollapsibleAccountSection id={SECTION_IDS.team} title="Teams">
         {/* Team row */}
@@ -5271,13 +5275,13 @@ export default function AccountDetailPage() {
                   return (
                     <div key={m.id} className="flex flex-col items-center">
                     <div
-                      data-team-chip-frame={emailSelectMode && emailPicks.has(`m:${m.id}`) ? "selected" : "idle"}
-                      className={`relative rounded-lg transition-colors ${emailSelectMode && emailPicks.has(`m:${m.id}`) ? "bg-indigo-50 ring-2 ring-indigo-400 p-1 -m-1" : ""}`}
+                      data-team-chip-frame={selectMode && emailPicks.has(`m:${m.id}`) ? "selected" : "idle"}
+                      className={`relative rounded-lg transition-colors ${selectMode && emailPicks.has(`m:${m.id}`) ? "bg-indigo-50 ring-2 ring-indigo-400 p-1 -m-1" : ""}`}
                     >
                     <button
                       title={m.full_name}
-                      aria-pressed={emailSelectMode ? emailPicks.has(`m:${m.id}`) : undefined}
-                      onClick={() => emailSelectMode ? toggleEmailPick(`m:${m.id}`) : (full && setPanel({ kind: "member", item: full }))}
+                      aria-pressed={selectMode ? emailPicks.has(`m:${m.id}`) : undefined}
+                      onClick={() => selectMode ? toggleEmailPick(`m:${m.id}`) : (full && setPanel({ kind: "member", item: full }))}
                       className="group relative flex flex-col items-center gap-0.5 rounded-lg hover:opacity-80 transition-opacity"
                     >
                       {m.avatar_url
@@ -5322,7 +5326,7 @@ export default function AccountDetailPage() {
                         const nameParts = c.name.trim().split(" ");
                         const firstName = nameParts[0] ?? "";
                         const lastName = nameParts.slice(1).join(" ");
-                        const isSelected = emailSelectMode ? emailPicks.has(`c:${c.id}`) : (panel?.kind === "contact" && panel.item.id === c.id);
+                        const isSelected = selectMode ? emailPicks.has(`c:${c.id}`) : (panel?.kind === "contact" && panel.item.id === c.id);
                         return (
                           <div
                             key={c.id}
@@ -5333,12 +5337,12 @@ export default function AccountDetailPage() {
                               title={`${c.name}${c.role ? ` · ${c.role}` : ""}`}
                               aria-pressed={isSelected}
                               data-selected={isSelected ? "true" : undefined}
-                              onClick={() => emailSelectMode ? toggleEmailPick(`c:${c.id}`) : setPanel({ kind: "contact", item: c })}
+                              onClick={() => selectMode ? toggleEmailPick(`c:${c.id}`) : setPanel({ kind: "contact", item: c })}
                               className={`flex flex-col items-center gap-0.5 rounded-lg transition-colors ${isSelected ? "" : "hover:opacity-80"}`}
                             >
                               <div className="h-9 w-9 rounded-full flex items-center justify-center text-[11px] font-semibold ring-2 ring-white"
                                 style={{ background: "rgba(99,102,241,0.13)", color: "#4f46e5" }}>
-                                {emailSelectMode ? (isSelected ? "✓" : "") : initials}
+                                {selectMode ? (isSelected ? "✓" : "") : initials}
                               </div>
                               <span className="text-[10px] font-medium text-[var(--twilio-navy)] max-w-[72px] break-words text-center leading-tight">{firstName}</span>
                               {lastName && <span className="text-[10px] text-[var(--twilio-navy)] opacity-60 max-w-[72px] break-words text-center leading-tight">{lastName}</span>}
@@ -5364,13 +5368,21 @@ export default function AccountDetailPage() {
             </div>
           </div>
           <div className="mt-3 pt-2" style={{ borderTop: "1px solid var(--border, rgba(0,0,0,0.08))" }}>
+            <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => { setEmailSelectMode((v) => !v); setEmailPicks(new Set()); setEmailCopied(false); }}
+              onClick={() => { const on = !emailSelectMode; setEmailSelectMode(on); if (!on && !timeSelectMode) { setEmailPicks(new Set()); setEmailCopied(false); } }}
               aria-pressed={emailSelectMode}
-              className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 transition-colors"
-            >Select for email</button>
-            {emailSelectMode && (() => {
+              className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold shadow-sm transition-colors ${emailSelectMode ? "border-indigo-600 bg-indigo-600 text-white" : "border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50"}`}
+            >Multi-select emails</button>
+            <button
+              type="button"
+              onClick={() => { const on = !timeSelectMode; setTimeSelectMode(on); if (!on && !emailSelectMode) { setEmailPicks(new Set()); setEmailCopied(false); } }}
+              aria-pressed={timeSelectMode}
+              className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold shadow-sm transition-colors ${timeSelectMode ? "border-indigo-600 bg-indigo-600 text-white" : "border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50"}`}
+            >Multi-select available times</button>
+            </div>
+            {selectMode && (() => {
               const picked: { name: string; email: string }[] = [];
               for (const m of internalMembers) {
                 if (emailPicks.has(`m:${m.id}`)) picked.push({ name: m.full_name, email: preferredEmail(allMembers.find((tm) => tm.id === m.id) ?? m) });
@@ -5396,6 +5408,7 @@ export default function AccountDetailPage() {
               for (const c of contacts) if (emailPicks.has(`c:${c.id}`)) plannerPeople.push({ id: `c:${c.id}`, name: c.name, zone: c.timezone || null });
               return (
                 <div data-testid="email-select-panel" className="mt-2 rounded-md border border-gray-200 bg-gray-50 p-2 text-xs">
+                  {emailSelectMode && (<>
                   <div className="flex items-center gap-2 mb-1">
                     <span className="font-semibold text-[var(--twilio-navy)]">{addrs.length} email{addrs.length === 1 ? "" : "s"} selected</span>
                     <button
@@ -5404,12 +5417,16 @@ export default function AccountDetailPage() {
                       onClick={() => {
                         void copyTextToClipboard(list).then(() => { setEmailCopied(true); window.setTimeout(() => setEmailCopied(false), 1500); });
                       }}
-                      className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 disabled:opacity-40"
+                      className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50 disabled:opacity-40 disabled:hover:bg-white"
                     >{emailCopied ? "Copied" : "Copy Emails"}</button>
                   </div>
                   <p data-testid="email-select-list" className="break-all text-[var(--twilio-navy)]">{list || <span className="italic text-[var(--twilio-gray-60)]">Select people above.</span>}</p>
                   {noEmail.length > 0 && <p className="mt-1 text-[var(--twilio-gray-60)]">No email: {noEmail.join(", ")}</p>}
-                  {plannerPeople.length > 0 && <OverlapPlanner people={plannerPeople} viewerZone={viewerTz} />}
+                  </>)}
+                  {timeSelectMode && !emailSelectMode && plannerPeople.length === 0 && (
+                    <p className="italic text-[var(--twilio-gray-60)]">Select people above to compare their schedules.</p>
+                  )}
+                  {timeSelectMode && plannerPeople.length > 0 && <OverlapPlanner people={plannerPeople} viewerZone={viewerTz} selectTimes />}
                 </div>
               );
             })()}
@@ -6204,7 +6221,7 @@ export default function AccountDetailPage() {
       </div>
 
       {/* ── Right: detail panel — space always reserved, content appears on selection ── */}
-      <div data-testid="right-sidebar" className={`${rightCollapsed ? "w-9" : "w-80"} relative shrink-0 transition-[width] duration-150`} style={{ borderLeft: "1px solid var(--border, rgba(0,0,0,0.08))", background: "var(--surface, #fff)" }}>
+      <div data-testid="right-sidebar" className={`${rightCollapsed ? "w-9" : panel ? "w-72 max-w-[30vw] min-w-[220px]" : "w-52 max-w-[20vw] min-w-[160px]"} relative shrink-0 transition-[width] duration-150`} style={{ borderLeft: "1px solid var(--border, rgba(0,0,0,0.08))", background: "var(--surface, #fff)" }}>
         <button
           type="button"
           onClick={() => sectionCollapse.toggle(SECTION_IDS.rightSidebar)}
@@ -6393,7 +6410,7 @@ function ThreadChatPanel({ thread, onClose }: { thread: GmailThread; onClose: ()
         .map(m => `From: ${m.from}\nDate: ${m.date}\n\n${m.body}`)
         .join("\n\n---\n\n")
         .slice(0, 8000);
-      const token = localStorage.getItem("agentpm_access");
+      const token = getAccessToken();
       const baseUrl = (import.meta.env["VITE_API_BASE_URL"] as string) ?? "/api/v1";
       const res = await fetch(`${baseUrl}/agents/sessions/send/`, {
         method: "POST",

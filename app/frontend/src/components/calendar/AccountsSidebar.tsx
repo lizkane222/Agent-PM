@@ -1,6 +1,11 @@
 import { useState, useEffect } from "react";
 import { airtableApi, accountsApi } from "../../lib/api";
 import type { AirtableAccount } from "../../types";
+import { accountOptionKey, actionItemAccountPayload, type AccountSource } from "../../lib/accountIds";
+
+/** An account pill. `source` says which id space `id` is in: the per-user Admin workspace and
+ * app-only accounts carry a Django `Account` id, which is NOT an AirtableAccount pk. */
+type SidebarAccount = AirtableAccount & { source: AccountSource };
 import CorporateIcon from "../../assets/icons/Corporate.svg?react";
 import {
   CALENDAR_DRAG_KEY,
@@ -68,7 +73,7 @@ export default function AccountsSidebar({
   open: boolean;
   onToggle: () => void;
   eventAccountLinks: Map<string, { accountName: string; accountId: number }>;
-  onLink: (accountId: number, accountName: string, eventUid?: string) => void;
+  onLink: (accountId: number, accountName: string, eventUid?: string, source?: AccountSource) => void;
   /** Recurring meetings: also link earlier / later synced instances when an account is assigned. */
   updateHistorical?: boolean;
   onUpdateHistoricalChange?: (on: boolean) => void;
@@ -84,9 +89,9 @@ export default function AccountsSidebar({
   onShowUnlinkedView?: () => void;
   unlinkedCount?: number;
 }) {
-  const [accounts, setAccounts] = useState<AirtableAccount[]>([]);
-  const [dropTargetId, setDropTargetId] = useState<number | null>(null);
-  const [draggingId, setDraggingId] = useState<number | null>(null);
+  const [accounts, setAccounts] = useState<SidebarAccount[]>([]);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
   // A brief glow each time the panel opens, so the two recurring-meeting options get noticed.
   const [glow, setGlow] = useState(false);
   useEffect(() => {
@@ -107,14 +112,14 @@ export default function AccountsSidebar({
       const adminNameLower = adminAcct.company_name?.toLowerCase();
       // Exclude any AirtableAccount whose name matches the personal admin account —
       // the admin pill is per-user and supersedes any shared Airtable "Admin"/"ADMIN" row.
-      const filteredAtAccounts = atAccounts.filter(
-        (a) => a.name?.toLowerCase() !== adminNameLower
-      );
+      const filteredAtAccounts = atAccounts
+        .filter((a) => a.name?.toLowerCase() !== adminNameLower)
+        .map((a): SidebarAccount => ({ ...a, source: "airtable" }));
       const atNames = new Set(filteredAtAccounts.map((a) => a.name?.toLowerCase()));
       const appOnly = (appRes.data.results as { id: number; company_name: string; is_admin_account?: boolean }[])
         .filter((a) => !a.is_admin_account && !atNames.has(a.company_name?.toLowerCase()))
-        .map((a) => ({ id: a.id, name: a.company_name } as AirtableAccount));
-      const adminPill = { id: adminAcct.id, name: adminAcct.company_name } as AirtableAccount;
+        .map((a) => ({ id: a.id, name: a.company_name, source: "app" } as SidebarAccount));
+      const adminPill = { id: adminAcct.id, name: adminAcct.company_name, source: "app" } as SidebarAccount;
       const merged = [adminPill, ...filteredAtAccounts, ...appOnly].sort((a, b) =>
         a.name === adminAcct.company_name ? -1 : b.name === adminAcct.company_name ? 1 : a.name.localeCompare(b.name)
       );
@@ -126,18 +131,20 @@ export default function AccountsSidebar({
         const atNames = new Set(atAccounts.map((a) => a.name?.toLowerCase()));
         const appOnly = (appRes.data.results as { id: number; company_name: string }[])
           .filter((a) => !atNames.has(a.company_name?.toLowerCase()))
-          .map((a) => ({ id: a.id, name: a.company_name } as AirtableAccount));
-        setAccounts([...atAccounts, ...appOnly].sort((a, b) => a.name.localeCompare(b.name)));
+          .map((a) => ({ id: a.id, name: a.company_name, source: "app" } as SidebarAccount));
+        setAccounts([...atAccounts.map((a): SidebarAccount => ({ ...a, source: "airtable" })), ...appOnly].sort((a, b) => a.name.localeCompare(b.name)));
       }).catch(() => {});
     });
   }, []);
 
-  function handleAccountDragStart(e: React.DragEvent, account: AirtableAccount) {
+  function handleAccountDragStart(e: React.DragEvent, account: SidebarAccount) {
     e.dataTransfer.setData("calendarAccountId", String(account.id));
     e.dataTransfer.setData("calendarAccountName", account.name);
     e.dataTransfer.effectAllowed = "copy";
     (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY] = String(account.id);
     (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`] = account.name;
+    // Which id space `account.id` is in; action-item drop targets need it (see lib/accountIds.ts).
+    (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] = account.source;
 
     // Build a pill as the drag image. Must be in the DOM when setDragImage is called,
     // then removed immediately after so it never flashes on screen.
@@ -147,10 +154,10 @@ export default function AccountsSidebar({
     document.body.appendChild(pill);
     e.dataTransfer.setDragImage(pill, 60, 14);
     // Defer state + DOM cleanup — changing state during dragstart breaks the drag
-    setTimeout(() => { document.body.removeChild(pill); setDraggingId(account.id); }, 0);
+    setTimeout(() => { document.body.removeChild(pill); setDraggingId(accountOptionKey(account)); }, 0);
   }
 
-  function handleDropOnAccount(e: React.DragEvent, account: AirtableAccount) {
+  function handleDropOnAccount(e: React.DragEvent, account: SidebarAccount) {
     e.preventDefault();
     setDropTargetId(null);
     const w = window as unknown as Record<string, string>;
@@ -158,7 +165,7 @@ export default function AccountsSidebar({
     const eventUid = w[CALENDAR_DRAG_EVENT_KEY];
     if (eventUid) {
       delete w[CALENDAR_DRAG_EVENT_KEY];
-      onLink(account.id, account.name, eventUid);
+      onLink(account.id, account.name, eventUid, account.source);
       return;
     }
     // Action item dragged onto account chip — update its account association
@@ -168,7 +175,7 @@ export default function AccountsSidebar({
       delete w[`${CALENDAR_DRAG_KEY}_task`];
       delete w[`${CALENDAR_DRAG_KEY}_account`];
       delete w[`${CALENDAR_DRAG_KEY}_est`];
-      airtableApi.updateActionItemFields(airtableId, { account: account.id, account_name: account.name }).catch(() => {});
+      airtableApi.updateActionItemFields(airtableId, actionItemAccountPayload(account)).catch(() => {});
       window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
     }
   }
@@ -219,14 +226,14 @@ export default function AccountsSidebar({
                 onClick={() => onSelectAccount(selectedAccountName === acct.name ? null : acct.name)}
                 onDragStart={(e) => handleAccountDragStart(e, acct)}
                 onDragEnd={() => setDraggingId(null)}
-                onDragOver={(e) => { e.preventDefault(); setDropTargetId(acct.id); }}
+                onDragOver={(e) => { e.preventDefault(); setDropTargetId(accountOptionKey(acct)); }}
                 onDragLeave={() => setDropTargetId(null)}
                 onDrop={(e) => handleDropOnAccount(e, acct)}
                 className={[
                   "rounded-lg p-4 cursor-pointer transition-all select-none border",
-                  draggingId === acct.id
+                  draggingId === accountOptionKey(acct)
                     ? "opacity-40 scale-95 bg-indigo-50 border-indigo-300"
-                    : dropTargetId === acct.id
+                    : dropTargetId === accountOptionKey(acct)
                     ? "bg-indigo-50 border-indigo-400 border-2 shadow-md"
                     : isSelected
                     ? "bg-indigo-600 border-indigo-600 shadow-md"

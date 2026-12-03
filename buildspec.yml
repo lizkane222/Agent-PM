@@ -28,7 +28,7 @@ phases:
       - mkdir -p app/backend/staticfiles/frontend && cp -R app/frontend/dist/. app/backend/staticfiles/frontend/
       - cp deploy/aws/eb/Procfile app/backend/Procfile
       - cp -R deploy/aws/eb/.platform deploy/aws/eb/.ebextensions app/backend/
-      - chmod +x app/backend/.platform/hooks/*/*
+      - chmod +x app/backend/.platform/hooks/predeploy/*.sh app/backend/.platform/hooks/postdeploy/*.sh
 artifacts:
   base-directory: app/backend
   files:

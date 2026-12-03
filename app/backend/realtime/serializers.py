@@ -44,8 +44,7 @@ class AgentActivityEventSerializer(serializers.ModelSerializer):
 
 
 class SyncTokenSerializer(serializers.Serializer):
-    """Response payload for the Twilio Sync token endpoint."""
+    """Response payload for the Twilio Voice token endpoint."""
 
     token = serializers.CharField()
     identity = serializers.CharField()
-    sync_service_sid = serializers.CharField()

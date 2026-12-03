@@ -28,6 +28,7 @@ import type {
   ActionItemAttachment,
   AgentActivityEvent,
   AgentSession,
+  PrivateResult,
   SessionParticipant,
   AirtableAccount,
   AirtableActionItem,
@@ -92,7 +93,6 @@ import type {
 import {
   clearTokens,
   getAccessToken,
-  getRefreshToken,
   isTokenExpired,
   refreshAccessToken,
 } from "./auth";
@@ -171,9 +171,10 @@ apiClient.interceptors.request.use(async (config: InternalAxiosRequestConfig) =>
   // hit the server with a stale token. Uses the shared singleton from auth.ts
   // so concurrent callers never rotate the refresh token more than once.
   if (!token || isTokenExpired(token)) {
-    if (getRefreshToken()) {
-      token = await refreshAccessToken().catch(() => "");
-    }
+    // The refresh token is an HttpOnly cookie we cannot inspect, so just try it. A failure keeps
+    // whatever we had (the server will answer 401 and the response handler signs the user out).
+    const previous = token;
+    token = await refreshAccessToken().catch(() => previous);
   }
 
   if (token) {
@@ -267,14 +268,6 @@ apiClient.interceptors.response.use(
 
     if (error.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
-
-      if (!getRefreshToken()) {
-        clearTokens();
-        // Drop cached GETs so the next session can't read this user's data.
-        clearGetCache();
-        window.location.href = "/login";
-        return Promise.reject(error);
-      }
 
       // Queue concurrent 401s while a refresh is already in flight (shared
       // singleton in auth.ts ensures only one token rotation happens).
@@ -435,6 +428,20 @@ export const agentApi = {
     apiClient.get<SessionParticipant[]>("/agents/users/"),
   getTokenStats: (opts?: { fresh?: boolean }) =>
     apiClient.get<TokenStats>("/agents/sessions/token-stats/", freshConfig(opts)),
+  /** Tables the agent kept out of Claude for one session (owner only; never cached). */
+  listPrivateResults: (sessionId: number) =>
+    apiClient.get<{ results: PrivateResult[] }>(`/agents/sessions/${sessionId}/private-results/`, { noCache: true }),
+  getPrivateResult: (id: string) =>
+    apiClient.get<PrivateResult>(`/agents/private-results/${encodeURIComponent(id)}/`, { noCache: true }),
+  deletePrivateResult: (id: string) =>
+    apiClient.delete(`/agents/private-results/${encodeURIComponent(id)}/`),
+  /** CSV as a blob: the client authenticates with a Bearer header, so a plain link would be refused. */
+  exportPrivateResult: (id: string) =>
+    apiClient.get<Blob>(`/agents/private-results/${encodeURIComponent(id)}/export/`, {
+      params: { fmt: "csv" },
+      responseType: "blob",
+      noCache: true,
+    }),
 };
 
 export const schedulerApi = {
@@ -1170,7 +1177,7 @@ export const agentSkillsApi = {
     apiClient.post<{ results: SkillEstimateRow[]; failed: string[]; remaining: number }>(
       "/skills/agent-skills/token-estimates/", skillId === undefined ? {} : { skill_id: skillId }),
   voiceStart: (id: number, input?: SkillRunInput) =>
-    apiClient.post<{ key: string; script: string; warnings: string[]; run_id?: string | null }>(`/skills/agent-skills/${id}/voice-start/`, input ?? {}),
+    apiClient.post<{ key: string; script: string; warnings: string[]; run_id?: string | null; private_results?: SkillRunResult["private_results"] }>(`/skills/agent-skills/${id}/voice-start/`, input ?? {}),
   keywordCatalog: () =>
     apiClient.get<{ keywords: KeywordTemplate[] }>("/skills/agent-skills/resolve-keywords/"),
   resolveKeywords: (text: string) =>

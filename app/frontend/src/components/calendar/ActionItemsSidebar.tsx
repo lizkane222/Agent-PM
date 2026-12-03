@@ -5,6 +5,7 @@ import { useActionItemFieldOptions } from "../../hooks/useActionItemFieldOptions
 import { useScheduledOccurrences } from "../../hooks/useScheduledOccurrences";
 import { useActionItemList } from "../../hooks/useActionItemList";
 import { airtableApi, schedulerApi, teamApi } from "../../lib/api";
+import { actionItemAccountPayload, airtableAccountPayload, type AccountSource } from "../../lib/accountIds";
 import { addLog } from "../../lib/appLog";
 import { logActionItemUpdate } from "../../lib/actionItemLog";
 import { htmlToPreviewText } from "../../lib/noteHelpers";
@@ -89,7 +90,7 @@ function ActionItemCard_Cal({ item, onDragStart, onDelete, onReminderToggle, onU
   onReminderToggle: () => void;
   onUpdate: (patch: Partial<AirtableActionItem>) => void;
   onOpenModal: (item: AirtableActionItem) => void;
-  onAccountDrop: (accountId: number, accountName: string) => void;
+  onAccountDrop: (accountId: number, accountName: string, source?: AccountSource) => void;
   /** The user's action-item color — the same one the grid paints scheduled items with. */
   accent: string;
 }) {
@@ -160,10 +161,12 @@ function ActionItemCard_Cal({ item, onDragStart, onDelete, onReminderToggle, onU
         const w = window as unknown as Record<string, string>;
         const accountId = Number(w[CALENDAR_DRAG_ACCOUNT_KEY]);
         const accountName = w[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`] || "";
+        const source = w[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
         if (accountId) {
           delete w[CALENDAR_DRAG_ACCOUNT_KEY];
+          delete w[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`];
           delete w[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`];
-          onAccountDrop(accountId, accountName);
+          onAccountDrop(accountId, accountName, source);
         }
       }}
       className="rounded-lg select-none cursor-pointer group"
@@ -441,8 +444,7 @@ export default function ActionItemsSidebar({ expandItemId, colors = DEFAULT_COLO
         priority: form.priority,
         status: form.status,
         due_date: form.due_date || null,
-        account: acct?.id ?? null,
-        account_name: form.account_name || null,
+        ...airtableAccountPayload(acct?.id, form.account_name || null),
         estimated_time: form.estimated_time || 0,
         time_spent: form.time_spent || 0,
         prep_time: form.prep_time || 0,
@@ -565,9 +567,10 @@ export default function ActionItemsSidebar({ expandItemId, colors = DEFAULT_COLO
                   onDelete={() => handleDelete(item)}
                   onUpdate={(patch) => void handleUpdate(item, patch)}
                   onOpenModal={(item) => setModalItem(item)}
-                  onAccountDrop={(accountId, accountName) => {
-                    setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? { ...i, account: accountId, account_name: accountName } : i));
-                    updateFields(item.airtable_id, { account: accountId, account_name: accountName }).catch(() => {
+                  onAccountDrop={(accountId, accountName, source) => {
+                    const acctPayload = actionItemAccountPayload({ id: accountId, name: accountName, source });
+                    setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? { ...i, ...acctPayload } : i));
+                    updateFields(item.airtable_id, acctPayload).catch(() => {
                       setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? item : i));
                     });
                     window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
@@ -751,7 +754,7 @@ export default function ActionItemsSidebar({ expandItemId, colors = DEFAULT_COLO
       {modalItem && (
         <ActionItemModal
           item={modalItem}
-          accountId={accounts.find((a) => a.name === modalItem.account_name)?.id}
+          // No id: `accounts` here are AirtableAccounts, but the modal wants a Django Account id. The artifact picker resolves it by name.
           teamMembers={teamMembers}
           onClose={() => setModalItem(null)}
           onUpdated={(updated: AirtableActionItem) => {

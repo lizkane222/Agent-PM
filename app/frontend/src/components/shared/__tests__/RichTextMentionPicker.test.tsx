@@ -11,7 +11,7 @@
  * onUpdate, so a stub would prove nothing. Text is delivered by paste because
  * ProseMirror ignores synthetic per-character keydown in jsdom.
  */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { server } from "../../../test/msw-server";
@@ -132,6 +132,83 @@ describe("@ user picker", () => {
 
     await waitFor(() => expect(dropdown()).toBeInTheDocument());
     // A z-50 dropdown is painted under any z-50 panel that contains it.
-    expect(dropdown()?.className).toContain("z-[100]");
+    expect(Number((dropdown() as HTMLElement).style.zIndex)).toBeGreaterThan(100);
+  });
+});
+
+describe("@# record picker — account names and staying on screen", () => {
+  it("shows the account each record belongs to, so same-named records can be told apart", async () => {
+    server.use(http.get("*/api/v1/search/", () => HttpResponse.json({ results: [
+      { type: "action_item", type_label: "Action item", id: 1, title: "Kickoff", detail: "", account: "Acme Corp", meta: "", url: "/a", accent: "" },
+      { type: "action_item", type_label: "Action item", id: 2, title: "Kickoff", detail: "", account: "Beta Inc", meta: "", url: "/b", accent: "" },
+    ] })));
+    renderEditor();
+    type("@#kick");
+    await waitFor(() => expect(screen.getAllByText("Kickoff")).toHaveLength(2));
+    const tags = screen.getAllByTestId("mention-ref-account").map((n) => n.textContent);
+    expect(tags).toEqual(["Action item · Acme Corp", "Action item · Beta Inc"]);
+  });
+
+  describe("with real layout numbers", () => {
+    const protoSaved: Record<string, PropertyDescriptor | undefined> = {};
+    function stub(name: string, get: (this: HTMLElement) => unknown) {
+      protoSaved[name] = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name);
+      Object.defineProperty(HTMLElement.prototype, name, { configurable: true, get });
+    }
+    function restore() {
+      for (const [k, d] of Object.entries(protoSaved)) {
+        if (d) Object.defineProperty(HTMLElement.prototype, k, d); else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[k];
+      }
+    }
+    const rect = (top: number, left = 20) => ({ top, bottom: top + 30, left, right: left + 300, width: 300, height: 30, x: left, y: top, toJSON() {} }) as DOMRect;
+    function layout(anchorTop: number, anchorLeft = 20) {
+      stub("offsetParent", function () { return this.parentElement; });
+      stub("offsetHeight", function () { return this.hasAttribute("data-mention-dropdown") ? 230 : 176; });
+      stub("offsetWidth", () => 260);
+      stub("scrollHeight", () => 400);
+      vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(() => rect(anchorTop, anchorLeft));
+    }
+    afterEach(() => { restore(); vi.restoreAllMocks(); });
+
+    it("flips below when there is no room above the editor", async () => {
+      layout(40);                       // 40px from the top of a 768px window
+      renderEditor();
+      type("@#ac");
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeInTheDocument());
+      await waitFor(() => expect(dropdown()?.getAttribute("data-placement")).toBe("below"));
+    });
+
+    it("shortens the list when neither side has room", async () => {
+      layout(150);                      // 142px above, 232px below in a 420px window
+      vi.stubGlobal("innerHeight", 420);
+      renderEditor();
+      type("@#ac");
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeInTheDocument());
+      await waitFor(() => {
+        const list = dropdown()?.querySelector(".overflow-y-auto") as HTMLElement;
+        expect(parseInt(list.style.maxHeight, 10)).toBeLessThan(176);
+      });
+      vi.unstubAllGlobals();
+    });
+
+    it("slides left instead of running off the right edge", async () => {
+      layout(500, 900);                 // 900 + 260 > 1024 window width
+      renderEditor();
+      type("@#ac");
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeInTheDocument());
+      await waitFor(() => expect((dropdown() as HTMLElement).style.left).toBe("756px"));   // 1024 - 8 - 260
+    });
+  });
+});
+
+describe("@# record picker — drawn above everything", () => {
+  it("is a fixed-position portal on <body> with the top z-index, so no panel can clip it", async () => {
+    renderEditor();
+    type("@#ac");
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeInTheDocument());
+    const dd = dropdown() as HTMLElement;
+    expect(dd.parentElement).toBe(document.body);
+    expect(dd.style.position).toBe("fixed");
+    expect(Number(dd.style.zIndex)).toBeGreaterThanOrEqual(2147483000);
   });
 });

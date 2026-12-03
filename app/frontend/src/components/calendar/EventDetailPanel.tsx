@@ -3,6 +3,7 @@ import { useStatusLabels } from "../../hooks/useStatusLabels";
 import { useActionItemFieldOptions } from "../../hooks/useActionItemFieldOptions";
 import DOMPurify from "dompurify";
 import { schedulerApi } from "../../lib/api";
+import { actionItemAccountPayload, type AccountSource } from "../../lib/accountIds";
 import { toLocalISO } from "twilio-agent-pm-shared";
 import type { CalendarEvent, AirtableActionItem } from "../../types";
 import type { EventCategory } from "../../types/calendar";
@@ -54,7 +55,7 @@ export interface EventDetailPanelProps {
   onClose: () => void;
   onCollapse: () => void;
   linkedAccount?: { accountName: string; accountId: number } | null;
-  onDropAccount?: (accountId: number, accountName: string) => void;
+  onDropAccount?: (accountId: number, accountName: string, source?: AccountSource) => void;
   onUnlink?: () => void;
   onRemove?: () => void;
   onDelete?: () => void;
@@ -289,9 +290,10 @@ export default function EventDetailPanel({ event, onClose, onCollapse, linkedAcc
         if (accountId) {
           delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
           if (isScheduledActionItem && onUpdateActionItem) {
-            onUpdateActionItem({ account: accountId, account_name: accountName });
+            const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
+            onUpdateActionItem(actionItemAccountPayload({ id: accountId, name: accountName, source: dragSource }));
           } else if (onDropAccount) {
-            onDropAccount(accountId, accountName);
+            onDropAccount(accountId, accountName, (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined);
           }
         }
       }}
