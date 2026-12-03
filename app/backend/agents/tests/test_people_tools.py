@@ -20,6 +20,7 @@ from django.test import TestCase, override_settings
 
 from accounts.models import Account
 from agents.mcp_server import mcp_server
+from agents.tests.helpers_private import stored_text
 from scheduler.models import CalendarEvent
 from team.models import TeamMember, UserProfile
 
@@ -60,7 +61,10 @@ class FindPersonTests(_Base):
     def test_resolves_a_full_name(self):
         r = run("find_person", self.me, name="Melissa Ramirez")
         self.assertEqual(r["status"], "found")
-        self.assertEqual((r["person"]["name"], r["person"]["email"]), ("Melissa Ramirez", "mramirez@twilio.com"))
+        # The address is directory data the model does not read: it is in the private result, not the reply.
+        self.assertEqual(r["person"], {"name": "Melissa Ramirez", "title": "SA"})
+        self.assertNotIn("mramirez@twilio.com", str(r))
+        self.assertIn("mramirez@twilio.com", stored_text(r))
 
     def test_tolerates_a_misheard_name(self):
         self.assertEqual(run("find_person", self.me, name="Melisa Ramires")["person"]["name"], "Melissa Ramirez")
@@ -80,7 +84,7 @@ class FindPersonTests(_Base):
 
     def test_returns_only_directory_fields(self):
         person = run("find_person", self.me, name="Melissa Ramirez")["person"]
-        self.assertEqual(set(person), {"name", "email", "title"})
+        self.assertEqual(set(person), {"name", "title"})
 
     def test_a_person_with_no_email_cannot_be_used(self):
         TeamMember.objects.create(full_name="Noemail Person", email="")
@@ -113,7 +117,10 @@ class GetColleagueAvailabilityTests(_Base):
         self.assertEqual(r["status"], "ok")
         person = r["people"][0]
         self.assertEqual(person["name"], "Melissa Ramirez")
-        self.assertEqual(person["busy"], [{"start": "2026-10-19T10:00:00+00:00", "end": "2026-10-19T11:00:00+00:00"}])
+        # Busy times are people data: shown to the user (private result), counted for the model.
+        self.assertNotIn("busy", person)
+        self.assertEqual(person["busy_count"], 1)
+        self.assertIn("2026-10-19T10:00:00+00:00", stored_text(r))
         self.assertEqual([(s["start"][11:16], s["end"][11:16]) for s in r["free_slots"]], [("09:00", "10:00"), ("11:00", "17:00")])
 
     def test_my_own_busy_time_also_blocks_the_shared_slots(self):
@@ -130,7 +137,8 @@ class GetColleagueAvailabilityTests(_Base):
                                      start_datetime=at(19, 10), end_datetime=at(19, 11))
         r = self._ask(names=["Ana Diaz"])
         self.assertNotIn("SECRET", str(r))
-        self.assertEqual(set(r["people"][0]["busy"][0]), {"start", "end"})
+        self.assertNotIn("SECRET", stored_text(r))
+        self.assertEqual(r["people"][0]["busy_count"], 1)
 
     def test_names_are_resolved_fuzzily(self):
         with self._google({"mramirez@twilio.com": []}):
@@ -196,10 +204,11 @@ class GetColleagueAvailabilityTests(_Base):
         self.me.refresh_from_db()
         with self._google({"mramirez@twilio.com": [(at(19, 12), at(19, 15))]}):
             r = self._ask()
-        busy = r["people"][0]["busy"][0]
-        self.assertEqual(busy, {"start": "2026-10-19T05:00:00-07:00", "end": "2026-10-19T08:00:00-07:00"})
-        # And no raw-UTC marker anywhere in the answer the model reads.
-        self.assertNotIn("Z\"", str(r["people"][0]["busy"]).replace("'", '"'))
+        # The block is people data, so it lives in the private result (the user's card), in the caller's zone.
+        text = stored_text(r)
+        self.assertIn("2026-10-19T05:00:00-07:00", text)
+        self.assertIn("2026-10-19T08:00:00-07:00", text)
+        self.assertNotIn("Z\"", text)
 
     def test_a_typed_pst_profile_means_pacific_time_not_utc(self):
         # The real profile value. It used to be read as UTC, so the agent offered "9 to noon UTC".
@@ -283,7 +292,8 @@ class InviteToMeetingTests(_Base):
         self.assertEqual([a["email"] for a in self.event.attendees], ["mramirez@twilio.com"])
         self.assertEqual(self.google.sent, ["all"])
         self.assertTrue(self.event.invite_sent)
-        self.assertEqual(r["invited"], [{"name": "Melissa Ramirez", "email": "mramirez@twilio.com"}])
+        self.assertEqual(r["invited"], [{"name": "Melissa Ramirez"}])
+        self.assertIn("mramirez@twilio.com", stored_text(r))
 
     def test_asking_twice_never_emails_twice(self):
         self._invite()

@@ -4,7 +4,6 @@ import type { AgentActivityEvent, SyncToken } from "../../types";
 export const mockSyncToken: SyncToken = {
   token: "fake-access-token",
   identity: "1",
-  sync_service_sid: "IS" + "0".repeat(32),
 };
 
 export const mockReplyNotification: AgentActivityEvent = {

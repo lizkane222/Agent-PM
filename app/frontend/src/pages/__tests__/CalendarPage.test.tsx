@@ -1,5 +1,5 @@
 import { MemoryRouter } from "react-router-dom";
-import { render, screen, waitFor, fireEvent, within, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, within, cleanup, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../test/msw-server";
@@ -28,6 +28,7 @@ import {
   withAlpha,
 } from "../../lib/eventColors";
 import CalendarPage from "../CalendarPage";
+import KanbanCard from "../../components/calendar/KanbanCard";
 import { OCCURRENCE_MS } from "../../lib/reminderSections";
 
 // A 30-second clock tick would make "moves to Historical by itself" a 30-second test.
@@ -161,6 +162,8 @@ vi.mock("@fullcalendar/react", async () => {
               "2026-07-30T09:00:00",
           }),
       }),
+      // The real time grid body, which CalendarPage attaches its native HTML5 drop listener to.
+      React.createElement("div", { className: "fc-timegrid-body", "data-testid": "fc-timegrid-body" }),
       events?.map((ev) =>
         React.createElement("div", {
           key: ev.id,
@@ -208,7 +211,6 @@ vi.mock("@fullcalendar/interaction", () => ({ default: {} }));
 
 // ── Mock sub-components that trigger their own API calls ──────────────────────
 vi.mock("../../components/calendar/DayBar", () => ({ default: () => null }));
-vi.mock("../../components/calendar/LogTimePanel", () => ({ default: () => null }));
 // Real MeetingDetail carries WebSocket + Gong-notes machinery irrelevant here.
 // The stub surfaces just the attendance pill so CalendarPage's wiring is exercised.
 vi.mock("../../components/calendar/MeetingDetail", async () => {
@@ -303,7 +305,7 @@ vi.mock("../../components/calendar/AccountsSidebar", async () => {
       open?: boolean;
       onToggle?: () => void;
       onSelectAccount?: (name: string | null) => void;
-      onLink?: (accountId: number, accountName: string, eventUid?: string) => void;
+      onLink?: (accountId: number, accountName: string, eventUid?: string, source?: "airtable" | "app") => void;
       updateHistorical?: boolean;
       onUpdateHistoricalChange?: (on: boolean) => void;
       updateSubsequent?: boolean;
@@ -340,8 +342,16 @@ vi.mock("../../components/calendar/AccountsSidebar", async () => {
         }, "subsequent"),
         React.createElement("button", {
           key: "link", "data-testid": "link-first-event",
-          onClick: () => props.onLink?.(7, "Acme Corp", "series1_20260728"),
+          onClick: () => props.onLink?.(7, "Acme Corp", "series1_20260728", "airtable"),
         }, "Link event"),
+        React.createElement("button", {
+          key: "link-app", "data-testid": "link-app-event",
+          onClick: () => props.onLink?.(18, "Admin", "series1_20260728", "app"),
+        }, "Link event to app-only account"),
+        React.createElement("button", {
+          key: "link-nosrc", "data-testid": "link-unknown-source-event",
+          onClick: () => props.onLink?.(7, "Acme Corp", "series1_20260728"),
+        }, "Link event, source unknown"),
         // The real footer button that enters Log Time mode. Stubbed with a fixed
         // account so a test can reach the panel without driving account selection.
         React.createElement(
@@ -358,13 +368,17 @@ vi.mock("../../components/calendar/AccountsSidebar", async () => {
   };
 });
 vi.mock("../../components/calendar/EventDetailPanel", () => ({ default: () => null }));
-vi.mock("../../components/calendar/ItemsSidebar", () => ({ default: () => null }));
 vi.mock("../../components/calendar/RsvpDot", () => ({ default: () => null }));
 
 // ── Mock cross-cutting hooks / utilities ──────────────────────────────────────
 vi.mock("../../hooks/useLogGlow", () => ({ useLogGlow: () => {} }));
 vi.mock("../../components/comments/CommentContext", () => ({
   useCommentContext: () => ({ openComments: vi.fn() }),
+}));
+// The real action-items sidebar (components/calendar/ActionItemsSidebar) has an export-tray entry in
+// its card menu; the provider that backs it is mounted by App, not by this page.
+vi.mock("../../hooks/useExportTray", () => ({
+  useExportTray: () => ({ addToTray: vi.fn(), isSelected: vi.fn(() => false), exportMode: false }),
 }));
 vi.mock("../../lib/appLog", () => ({
   addLog: vi.fn(),
@@ -447,6 +461,28 @@ describe("CalendarPage", () => {
       );
       return { fire: async () => { fireEvent.click(screen.getByTestId("link-first-event")); await waitFor(() => expect(body).not.toBeNull()); return body!; } };
     }
+
+    it("sends the AirtableAccount id for an airtable entry, and ONLY the name for an app-only one", async () => {
+      renderPage();
+      const bodies: Record<string, unknown>[] = [];
+      server.use(
+        http.post("/api/v1/airtable/categorize/", async ({ request }) => {
+          bodies.push((await request.json()) as Record<string, unknown>);
+          return HttpResponse.json({ needs_categorization: false });
+        }),
+      );
+      fireEvent.click(await screen.findByTestId("link-first-event"));
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      expect(bodies[0]).toMatchObject({ account_id: 7, account_name: "Acme Corp" });
+      // Django Account 18 ("Admin") is AirtableAccount 18 (GoodInside) to the server: no id may go out.
+      fireEvent.click(screen.getByTestId("link-app-event"));
+      await waitFor(() => expect(bodies).toHaveLength(2));
+      expect(bodies[1]).toMatchObject({ account_id: null, account_name: "Admin" });
+      // A caller that does not say which id space it is in must not get its id trusted either.
+      fireEvent.click(screen.getByTestId("link-unknown-source-event"));
+      await waitFor(() => expect(bodies).toHaveLength(3));
+      expect(bodies[2]).toMatchObject({ account_id: null, account_name: "Acme Corp" });
+    });
 
     it("sends both options as false by default", async () => {
       renderPage();
@@ -2485,8 +2521,7 @@ describe("CalendarPage — editing an event", () => {
 
   // ── Log Week → Cloud Coach ──────────────────────────────────────────────────
   //
-  // The panel under test is CalendarPage's own local `LogTimePanel` (~L2844), not the
-  // unreachable twin in components/calendar/LogTimePanel.tsx. Request counts are
+  // The panel under test is CalendarPage's own local `LogTimePanel` (~L2844). Request counts are
   // asserted at the network layer via MSW rather than by mocking lib/api.ts, because
   // "one request instead of N" is precisely the behaviour that changed.
   describe("Log Week", () => {
@@ -2659,7 +2694,10 @@ describe("CalendarPage — linking artifacts to an event", () => {
     localStorage.clear();
     server.use(
       http.get("/api/v1/airtable/accounts/", () => HttpResponse.json({ results: [] })),
-      http.get("/api/v1/accounts/accounts/", () => HttpResponse.json({ results: [], count: 0 })),
+      // The Django account is found by NAME; its pk (1) is deliberately not the link's AirtableAccount pk (55).
+      http.get("/api/v1/accounts/accounts/", () => HttpResponse.json({
+        results: [{ id: 1, company_name: "Acme Corp", airtable_id: "recAcme" }], count: 1,
+      })),
       http.get("/api/v1/accounts/admin-account/", () => HttpResponse.json({ id: 1, company_name: "Admin" })),
     );
   });
@@ -2685,15 +2723,15 @@ describe("CalendarPage — linking artifacts to an event", () => {
     );
   }
 
-  /** Links "gcal-7" to account id 1 — the same account id `mockArtifact`/`mockCodeArtifact`
-   *  belong to, and the id `EventDetailPanel` will pass to `accountsApi.listArtifacts`.
+  /** Links "gcal-7" to "Acme Corp" (AirtableAccount 55). `mockArtifact`/`mockCodeArtifact` belong to
+   *  the DJANGO account 1, resolved by name, which is the id `listArtifacts` must receive.
    *  `handleEventClick` resolves the link via the singular GET, not the batch POST. */
   function linkEventToAccount() {
     server.use(
       http.get("/api/v1/airtable/event-link/", ({ request }) => {
         const uid = new URL(request.url).searchParams.get("event_uid");
         if (uid === "gcal-7") {
-          return HttpResponse.json({ linked: true, airtable_account_id: 1, account_name: "Acme Corp" });
+          return HttpResponse.json({ linked: true, airtable_account_id: 55, account_name: "Acme Corp" });
         }
         return HttpResponse.json({ linked: false });
       }),
@@ -3724,6 +3762,39 @@ describe("CalendarPage — Log Time rows and project auto-import", () => {
     expect(within(panel).getAllByText("Build widget").length).toBeGreaterThan(0);
   });
 
+  it("a work block whose action item has no account is filed under the account its calendar block shows", async () => {
+    serveWeek();
+    server.use(
+      http.get("/api/v1/scheduler/events/", () =>
+        HttpResponse.json([
+          { ...mockCalendarEvents[0], id: 81, google_event_id: "", title: "Orphan chore", calendar_id: "work_tracking", agentpm_airtable_id: "recORPHAN", account_name: "Acme Corp", start_datetime: at(9), end_datetime: at(9, 30) },
+          { ...mockCalendarEvents[0], id: 71, google_event_id: "g-71", title: "Acme standup", account_name: "Acme Corp", calendar_id: "primary", start_datetime: at(11), end_datetime: at(11, 30) },
+        ]),
+      ),
+      http.get("/api/v1/airtable/action-items/", () =>
+        HttpResponse.json([{ ...mockActionItem, id: 9, airtable_id: "recORPHAN", task: "Orphan chore", account_name: "" }]),
+      ),
+    );
+    await openPanel();
+    const panel = screen.getByText(/Log Time to Salesforce — Acme Corp/).closest(".rounded-2xl") as HTMLElement;
+    expect(within(panel).getAllByText("Orphan chore").length).toBeGreaterThan(0);
+  });
+
+  it("adds a calendar item to its Log Time day by event, once only", async () => {
+    serveWeek();
+    await openPanel();
+    const panel = () => screen.getByText(/Log Time to Salesforce — Acme Corp/).closest(".rounded-2xl") as HTMLElement;
+    expect(within(panel()).queryByText("Beta review")).not.toBeInTheDocument();
+    const add = () => act(() => { window.dispatchEvent(new CustomEvent("logtime-add-calendar-item", { detail: { eventId: 73 } })); });
+    add();
+    expect(await within(panel()).findByText("Beta review")).toBeInTheDocument();
+    add(); add();                                   // no duplicates
+    expect(within(panel()).getAllByText("Beta review")).toHaveLength(1);
+    // Already on the day through its own account: nothing is added a second time.
+    add(); window.dispatchEvent(new CustomEvent("logtime-add-calendar-item", { detail: { eventId: 71 } }));
+    await waitFor(() => expect(within(panel()).getAllByText("Acme standup")).toHaveLength(1));
+  });
+
   it("an action item's time is its calendar blocks that day, not its lifetime time_spent", async () => {
     serveWeek();
     await openPanel();
@@ -3748,6 +3819,167 @@ describe("CalendarPage — Log Time rows and project auto-import", () => {
     fireEvent.click(within(block).getByTitle("Remove"));
     await waitFor(() => expect(screen.queryByTestId("auto-project-badge")).not.toBeInTheDocument());
     expect(JSON.parse(localStorage.getItem("logtime::Acme Corp::suppressedAutoProjects") ?? "[]")).toHaveLength(1);
+  });
+
+  describe("meetings and calendar events are auto-filed under their account-page project", () => {
+    const proj = (id: number, name: string, over: Record<string, unknown> = {}) => ({
+      id, account: 1, name, description: "", url: "", position: id, action_ids: [], meeting_ids: [], goal_ids: [],
+      resources: [], sf_data: {}, sf_project_id: `a0W00000000000${id}AAA`, kind: "project", created_at: "", ...over,
+    });
+    const ev = (id: number, title: string, hour: number, over: Record<string, unknown> = {}) => ({
+      ...mockCalendarEvents[0], id, google_event_id: `g-${id}`, title, account_name: "Acme Corp", calendar_id: "primary",
+      agentpm_airtable_id: "", project: null, start_datetime: at(hour), end_datetime: at(hour, 30), ...over,
+    });
+    function serve(events: unknown[], projects: unknown[], opts: { projectsDelayMs?: number } = {}) {
+      serveWeek();
+      server.use(
+        http.get("/api/v1/scheduler/events/", () => HttpResponse.json(events)),
+        http.get("/api/v1/airtable/action-items/", () => HttpResponse.json([])),
+        http.get("/api/v1/accounts/projects/", async () => {
+          if (opts.projectsDelayMs) await new Promise((r) => setTimeout(r, opts.projectsDelayMs));
+          return HttpResponse.json({ count: projects.length, next: null, previous: null, results: projects });
+        }),
+      );
+    }
+    async function open() {
+      render(<MemoryRouter><AppErrorProvider><CalendarPage /></AppErrorProvider></MemoryRouter>);
+      fireEvent.click(await screen.findByTestId("enter-log-time"));
+      await screen.findByText("Log Week");
+    }
+    const panelOf = () => screen.getByText(/Log Time to Salesforce — Acme Corp/).closest(".rounded-2xl") as HTMLElement;
+    /** The project block (has a Log button) whose header is `name`. */
+    const projectBlock = (name: string) =>
+      within(panelOf()).queryAllByText(name).map((el) => el.closest(".rounded-lg.border") as HTMLElement)
+        .find((b) => b && within(b).queryAllByRole("button", { name: /^(Log|Logged)$/ }).length > 0) ?? null;
+    const unassigned = () => (within(panelOf()).queryByText(/Unassigned — drag into a project/)?.parentElement ?? null) as HTMLElement | null;
+
+    const threeProjects = () => [
+      proj(5, "Widget Rollout", { meeting_ids: ["recM1"] }),
+      proj(7, "Gadget Launch", { goal_ids: ["8"] }),
+      proj(8, "Goal: gadget", { kind: "goal", meeting_ids: ["recM2"] }),
+      proj(9, "Gizmo Pilot"),
+    ];
+
+    it("files a meeting under its project, a goal's meeting under the goal's parent, and an FK event under its project", async () => {
+      serve(
+        [
+          ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }),
+          ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" }),
+          ev(83, "Gizmo FK call", 11, { project: 9 }),
+          ev(84, "Random chat", 12),
+        ],
+        threeProjects(),
+      );
+      await open();
+      await waitFor(() => expect(projectBlock("Widget Rollout")).toBeTruthy());
+      expect(within(projectBlock("Widget Rollout")!).getByText("Widget standup")).toBeInTheDocument();
+      expect(within(projectBlock("Gadget Launch")!).getByText("Gadget goal sync")).toBeInTheDocument();
+      expect(within(projectBlock("Gizmo Pilot")!).getByText("Gizmo FK call")).toBeInTheDocument();
+      expect(within(projectBlock("Widget Rollout")!).queryByText("Gadget goal sync")).not.toBeInTheDocument();
+      // The goal itself is never a project block; an unfiled meeting stays in the pool.
+      expect(projectBlock("Goal: gadget")).toBeNull();
+      expect(within(unassigned()!).getByText("Random chat")).toBeInTheDocument();
+      expect(screen.getAllByTestId("auto-project-badge")).toHaveLength(3);
+    });
+
+    it("a manual unassign wins over the auto placement", async () => {
+      localStorage.setItem("logtime::Acme Corp::itemAssignments", JSON.stringify({ "2026-07-28::e::81": 0 }));
+      serve(
+        [ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }), ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" })],
+        threeProjects(),
+      );
+      await open();
+      await waitFor(() => expect(projectBlock("Gadget Launch")).toBeTruthy());
+      expect(within(unassigned()!).getByText("Widget standup")).toBeInTheDocument();
+      expect(within(projectBlock("Widget Rollout")!).queryByText("Widget standup")).not.toBeInTheDocument();
+    });
+
+    it("a project dragged onto the day by hand is not duplicated, and still receives its meetings", async () => {
+      serve(
+        [ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }), ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" })],
+        threeProjects(),
+      );
+      server.use(
+        http.get("/api/v1/salesforce/log-time-assignments/", () =>
+          HttpResponse.json([{ id: 501, date: "2026-07-28", project: -10005, project_sf_id: "a0W000000000005AAA", project_name: "Widget Rollout", position: 0 }]),
+        ),
+      );
+      await open();
+      await waitFor(() => expect(projectBlock("Gadget Launch")).toBeTruthy());
+      expect(within(panelOf()).getAllByText("Widget Rollout").filter((el) => el.closest(".rounded-lg.border") && projectBlock("Widget Rollout")?.contains(el))).toHaveLength(1);
+      expect(within(projectBlock("Widget Rollout")!).getByText("Widget standup")).toBeInTheDocument();
+      // Only the Gadget project is auto-added; the manual one carries no badge.
+      expect(screen.getAllByTestId("auto-project-badge")).toHaveLength(1);
+    });
+
+    it("a dismissed project stays dismissed and its rows go back to unassigned", async () => {
+      serve(
+        [
+          ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }),
+          ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" }),
+          ev(83, "Gizmo FK call", 11, { project: 9 }),
+        ],
+        threeProjects(),
+      );
+      await open();
+      await waitFor(() => expect(projectBlock("Widget Rollout")).toBeTruthy());
+      fireEvent.click(within(projectBlock("Widget Rollout")!).getByTitle("Remove"));
+      await waitFor(() => expect(projectBlock("Widget Rollout")).toBeNull());
+      expect(within(unassigned()!).getByText("Widget standup")).toBeInTheDocument();
+      expect(screen.getAllByTestId("auto-project-badge")).toHaveLength(2);
+    });
+
+    it("categorizes when the projects arrive after the events", async () => {
+      serve(
+        [ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }), ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" })],
+        threeProjects(),
+        { projectsDelayMs: 150 },
+      );
+      await open();
+      expect(screen.queryAllByTestId("auto-project-badge")).toHaveLength(0);
+      await waitFor(() => expect(screen.getAllByTestId("auto-project-badge")).toHaveLength(2));
+      expect(within(projectBlock("Widget Rollout")!).getByText("Widget standup")).toBeInTheDocument();
+    });
+
+    it("does not categorize rows the panel does not list (did-not-attend, zero-length, removed, other account)", async () => {
+      localStorage.setItem("logtime::Acme Corp::removedRows", JSON.stringify(["2026-07-28::e::85"]));
+      serve(
+        [
+          ev(81, "Skipped sync", 9, { agentpm_airtable_id: "recM1", attended: false }),
+          ev(82, "Zero length", 10, { agentpm_airtable_id: "recM2", end_datetime: at(10) }),
+          ev(83, "Beta call", 11, { project: 9, account_name: "Beta Inc" }),
+          ev(85, "Removed row", 12, { project: 9 }),
+          ev(86, "Plain meeting", 13),
+        ],
+        threeProjects(),
+      );
+      await open();
+      await screen.findAllByText("Plain meeting");
+      expect(screen.queryAllByTestId("auto-project-badge")).toHaveLength(0);
+    });
+
+    it("two projects on one day each get their own rows, without a write storm to localStorage", async () => {
+      const writes: string[] = [];
+      const orig = Storage.prototype.setItem;
+      const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+        writes.push(k);
+        return orig.call(this, k, v);
+      });
+      try {
+        serve(
+          [ev(81, "Widget standup", 9, { agentpm_airtable_id: "recM1" }), ev(82, "Gadget goal sync", 10, { agentpm_airtable_id: "recM2" })],
+          threeProjects(),
+        );
+        await open();
+        await waitFor(() => expect(screen.getAllByTestId("auto-project-badge")).toHaveLength(2));
+        // Auto-filing is derived, never written: none of the panel's assignment stores is touched.
+        const panelWrites = writes.filter((k) => /logtime::.*::(itemAssignments|suppressedAutoProjects|pseudoAssignments|removedRows|pinnedItems)$/.test(k));
+        expect(panelWrites).toEqual([]);
+        expect(within(projectBlock("Widget Rollout")!).queryByText("Gadget goal sync")).not.toBeInTheDocument();
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 
   describe("Log button (Mark and Log are one)", () => {
@@ -3787,6 +4019,132 @@ describe("CalendarPage — Log Time rows and project auto-import", () => {
     }
 
     const block = (name: string) => screen.getAllByText(name).map((el) => el.closest(".rounded-lg.border") as HTMLElement).find((b) => b && within(b).queryAllByRole("button", { name: /^(Log|Logged)$/ }).length > 0)!;
+
+    it("a project dropped anywhere on a day is added to that day, even on top of a project already there", async () => {
+      const posts: Array<Record<string, unknown>> = [];
+      serveTwoProjects(posts);
+      server.use(
+        http.get("/api/v1/accounts/projects/", () =>
+          HttpResponse.json({
+            count: 3, next: null, previous: null,
+            results: [
+              { id: 5, account: 1, name: "Widget Rollout", description: "", url: "", position: 0, action_ids: ["recWIDGET"], meeting_ids: [], goal_ids: [], resources: [], sf_data: {}, sf_project_id: "a0W000000000001AAA", kind: "project", created_at: "" },
+              { id: 7, account: 1, name: "Gadget Launch", description: "", url: "", position: 1, action_ids: ["recGADGET"], meeting_ids: [], goal_ids: [], resources: [], sf_data: {}, sf_project_id: "a0W000000000002AAA", kind: "project", created_at: "" },
+              { id: 9, account: 1, name: "Gizmo Pilot", description: "", url: "", position: 2, action_ids: [], meeting_ids: [], goal_ids: [], resources: [], sf_data: {}, sf_project_id: "a0W000000000003AAA", kind: "project", created_at: "" },
+            ],
+          }),
+        ),
+      );
+      render(<MemoryRouter><AppErrorProvider><CalendarPage /></AppErrorProvider></MemoryRouter>);
+      fireEvent.click(await screen.findByTestId("enter-log-time"));
+      await screen.findByText("Log Week");
+      await waitFor(() => expect(screen.getAllByRole("button", { name: "Log" }).length).toBeGreaterThanOrEqual(2));
+
+      // The header list shows the project once. Drag it from there.
+      const pill = (await screen.findAllByText("Gizmo Pilot")).map((el) => el.closest("[draggable='true']")).find(Boolean) as HTMLElement;
+      const types: string[] = [];
+      const store: Record<string, string> = {};
+      const dt = { types, setData: (k: string, v: string) => { store[k] = v; types.push(k.toLowerCase()); }, getData: (k: string) => store[k] ?? "", effectAllowed: "all", dropEffect: "none" };
+      fireEvent.dragStart(pill, { dataTransfer: dt });
+      expect(block("Gizmo Pilot")).toBeUndefined(); // only the header pill so far
+
+      // Drop it on top of a project block that is already on the day — not on the empty drop strip.
+      fireEvent.drop(block("Widget Rollout"), { dataTransfer: dt });
+      // It is now a block on the day (name plus its own Log button), not just the header pill.
+      await waitFor(() => expect(block("Gizmo Pilot")).toBeTruthy());
+      expect(block("Widget Rollout")).toBeTruthy(); // the existing project is untouched
+    });
+
+    it("an item dragged between the projects of a day is still assigned to the project it lands on", async () => {
+      serveTwoProjects([]);
+      render(<MemoryRouter><AppErrorProvider><CalendarPage /></AppErrorProvider></MemoryRouter>);
+      fireEvent.click(await screen.findByTestId("enter-log-time"));
+      await screen.findByText("Log Week");
+      await waitFor(() => expect(screen.getAllByRole("button", { name: "Log" }).length).toBeGreaterThanOrEqual(2));
+      // The item's own drag still lands on the project block (its handler must keep handling it).
+      const store: Record<string, string> = { logTimeItemKey: "x" };
+      const dt = { types: ["logtimeitemkey"], getData: (k: string) => store[k] ?? "", setData: () => {}, effectAllowed: "move", dropEffect: "none" };
+      const dropped = fireEvent.drop(block("Gadget Launch"), { dataTransfer: dt });
+      expect(dropped).toBe(false); // preventDefault was called: the project block took it
+    });
+
+    describe("the items inside a logged group are marked logged too", () => {
+      const gridBg = (title: string) =>
+        screen.queryAllByTestId("calendar-event").filter((el) => el.textContent === `⏱ ${title}`).map((el) => el.getAttribute("data-bg-color"));
+      const stored = () => JSON.parse(localStorage.getItem("logtime::Acme Corp::loggedItems") ?? "[]") as string[];
+
+      // The grid and the panel both need the fixture's day (July 28) inside the visible week.
+      beforeEach(() => {
+        const g = globalThis as Record<string, unknown>;
+        g.__TEST_RANGE_START__ = "2026-07-27T00:00:00.000Z";
+        g.__TEST_RANGE_END__ = "2026-08-03T00:00:00.000Z";
+      });
+      afterEach(() => {
+        const g = globalThis as Record<string, unknown>;
+        delete g.__TEST_RANGE_START__;
+        delete g.__TEST_RANGE_END__;
+      });
+
+      async function open(salesforce: boolean) {
+        serveTwoProjects([], salesforce);
+        render(<MemoryRouter><AppErrorProvider><CalendarPage /></AppErrorProvider></MemoryRouter>);
+        fireEvent.click(await screen.findByTestId("enter-log-time"));
+        await screen.findByText("Log Week");
+        await waitFor(() => expect(screen.getAllByRole("button", { name: "Log" }).length).toBeGreaterThanOrEqual(2));
+        if (salesforce) await new Promise((r) => setTimeout(r, 50)); // let the connection status land
+      }
+      // In Log Time mode the grid lists only events with an account link; leave it to see the whole grid.
+      async function showGrid() {
+        fireEvent.click(screen.getByTestId("enter-log-time"));
+        await waitFor(() => expect(gridBg("Build widget").length).toBeGreaterThan(0));
+      }
+
+      it("logging one project marks its rows, persists them, and fades exactly those items on the calendar", async () => {
+        await open(true);
+        fireEvent.click(within(block("Widget Rollout")).getByRole("button", { name: "Log" }));
+        await waitFor(() => expect(within(block("Widget Rollout")).getByRole("button", { name: "Logged" })).toBeDisabled());
+
+        // Persisted per item (local day + record id), for the Widget group only.
+        expect(stored().some((k) => k.endsWith("::i::recWIDGET"))).toBe(true);
+        expect(stored().some((k) => k.endsWith("::i::recGADGET"))).toBe(false);
+
+        await showGrid();
+        // Same base colour for both (both are action-item blocks): only the logged group's differ.
+        await waitFor(() => expect(gridBg("Build widget")).not.toEqual(gridBg("Ship gadget")));
+        expect(new Set(gridBg("Ship gadget")).size).toBe(1);
+      });
+
+      it("a failed log marks nothing", async () => {
+        await open(true);
+        server.use(http.post("/api/v1/salesforce/log-time/", () => HttpResponse.json({ detail: "no" }, { status: 502 })));
+        fireEvent.click(within(block("Widget Rollout")).getByRole("button", { name: "Log" }));
+        await screen.findByText(/Could not log this time to Salesforce/);
+        expect(stored()).toEqual([]);
+        await showGrid();
+        expect(gridBg("Build widget")).toEqual(gridBg("Ship gadget"));
+      });
+
+      it("before Salesforce is connected, the toggle marks the group's items and un-toggling clears them", async () => {
+        await open(false);
+        fireEvent.click(within(block("Widget Rollout")).getByRole("button", { name: "Log" }));
+        await within(block("Widget Rollout")).findByRole("button", { name: "Logged" });
+        expect(stored().some((k) => k.endsWith("::i::recWIDGET"))).toBe(true);
+
+        fireEvent.click(within(block("Widget Rollout")).getByRole("button", { name: "Logged" }));
+        await within(block("Widget Rollout")).findByRole("button", { name: "Log" });
+        expect(stored()).toEqual([]);
+        await showGrid();
+        expect(gridBg("Build widget")).toEqual(gridBg("Ship gadget"));
+      });
+
+      it("an item logged in the toggle mode is faded on the grid, and the other group's is not", async () => {
+        await open(false);
+        fireEvent.click(within(block("Widget Rollout")).getByRole("button", { name: "Log" }));
+        await within(block("Widget Rollout")).findByRole("button", { name: "Logged" });
+        await showGrid();
+        await waitFor(() => expect(gridBg("Build widget")).not.toEqual(gridBg("Ship gadget")));
+      });
+    });
 
     it("has no separate Mark button", async () => {
       serveTwoProjects([]);
@@ -4104,6 +4462,17 @@ describe("CalendarPage — pinned Claude skills", () => {
     expect(tab.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("is hidden while Log Time is on, and back when it is turned off", async () => {
+    pinned();
+    renderPage();
+    await within(await screen.findByTestId("calendar-skills-row")).findByRole("button", { name: /^Weekly Update/ });
+    fireEvent.click(await screen.findByTestId("enter-log-time"));
+    await screen.findByText("Log Week");
+    expect(screen.queryByTestId("calendar-skills-row")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("enter-log-time")); // now "Exit Log Time"
+    expect(await screen.findByTestId("calendar-skills-row")).toBeInTheDocument();
+  });
+
   it("scrolls sideways rather than wrapping when there are many", async () => {
     pinned();
     renderPage();
@@ -4117,5 +4486,105 @@ describe("CalendarPage — pinned Claude skills", () => {
     const row = await screen.findByTestId("calendar-skills-row");
     const card = document.querySelector("[data-content-view]") as HTMLElement;
     expect(row.parentElement).toBe(card.parentElement);
+  });
+});
+
+
+// 2026-11-16: an action item dragged onto the grid appeared twice. The cause was server side
+// (two stale Celery workers inserting the same row), but the browser must also be exactly
+// single-fire: one drop -> one POST, the drag globals are cleared, and a second drop event
+// with no new drag creates nothing.
+describe("dropping an action item on the grid is single-fire", () => {
+  const KEY = "calendarDragActionItemId";
+  const w = window as unknown as Record<string, string | undefined>;
+
+  function postCounter() {
+    const posted: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post("/api/v1/scheduler/events/", async ({ request }) => {
+        const body = await request.json() as Record<string, unknown>;
+        posted.push(body);
+        return HttpResponse.json({ ...mockCalendarEvents[0], id: 900 + posted.length, ...body }, { status: 201 });
+      }),
+    );
+    return posted;
+  }
+
+  // A real drag also carries the id in dataTransfer "text/plain" (it persists across handlers,
+  // unlike the window globals), so a second listener on the grid WOULD double-fire on it.
+  function nativeDrop(target: HTMLElement, id = "") {
+    const ev = new Event("drop", { bubbles: true, cancelable: true });
+    Object.assign(ev, { dataTransfer: { getData: () => id }, clientX: 0, clientY: 0 });
+    target.dispatchEvent(ev);
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    for (const k of [KEY, `${KEY}_task`, `${KEY}_account`, `${KEY}_est`]) delete w[k];
+  });
+
+  it("one native drop makes one POST, even after the grid effect has re-run", async () => {
+    const posted = postCounter();
+    renderPage();
+    const body = await screen.findByTestId("fc-timegrid-body");
+    // datesSet changes visibleRange, re-running the effect that attaches the listener.
+    fireEvent.click(screen.getByTestId("trigger-dates-set"));
+    fireEvent.click(screen.getByTestId("trigger-dates-set"));
+    await waitFor(() => expect(screen.getByTestId("fullcalendar")).toBeInTheDocument());
+
+    w[KEY] = "recDROP00000001";
+    w[`${KEY}_task`] = "Drop me once";
+    nativeDrop(body, "recDROP00000001");
+
+    await waitFor(() => expect(posted).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ agentpm_airtable_id: "recDROP00000001", calendar_id: "work_tracking" });
+    expect(w[KEY]).toBeUndefined();
+    expect(w[`${KEY}_task`]).toBeUndefined();
+  });
+
+  it("a second drop event with no new drag creates nothing", async () => {
+    const posted = postCounter();
+    renderPage();
+    const body = await screen.findByTestId("fc-timegrid-body");
+    w[KEY] = "recDROP00000002";
+    nativeDrop(body);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    nativeDrop(body);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(posted).toHaveLength(1);
+  });
+
+  it("a card dragged from the calendar KanbanCard drops once and clears the globals", async () => {
+    const posted = postCounter();
+    renderPage();
+    const body = await screen.findByTestId("fc-timegrid-body");
+    render(
+      <MemoryRouter>
+        <KanbanCard item={{ ...mockActionItem, airtable_id: "recKANBAN0000001", task: "From the kanban card" }}
+                    onStatusChange={() => {}} />
+      </MemoryRouter>,
+    );
+    const card = screen.getByText("From the kanban card").closest("[draggable]") as HTMLElement;
+    fireEvent.dragStart(card, { dataTransfer: { setData: () => {}, effectAllowed: "" } });
+    expect(w[KEY]).toBe("recKANBAN0000001");
+
+    nativeDrop(body);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toMatchObject({ agentpm_airtable_id: "recKANBAN0000001", title: "From the kanban card" });
+    expect(w[KEY]).toBeUndefined();
+
+    nativeDrop(body);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(posted).toHaveLength(1);
+  });
+
+  it("FullCalendar's own drop callback is not wired to a Draggable, so it cannot double-fire the native drop", () => {
+    // `droppable` + `drop` only fire for elements registered with FullCalendar's Draggable API.
+    // If someone registers one, a single drop would reach both handlers.
+    const src = import.meta.glob("../../**/*.tsx", { query: "?raw", import: "default", eager: true });
+    const offenders = Object.entries(src).filter(([f, t]) => !f.includes("__tests__") && /new Draggable\(/.test(t as string));
+    expect(offenders.map(([f]) => f)).toEqual([]);
   });
 });

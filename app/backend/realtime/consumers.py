@@ -225,6 +225,52 @@ class MeetingNotesConsumer(AsyncJsonWebsocketConsumer):
         })
 
 
+@database_sync_to_async
+def _may_view_call(user, call_sid: str) -> bool:
+    """True unless the call is recorded as belonging to someone else (admins see all)."""
+    from core.mixins import is_admin
+    from .models import VoiceSession
+
+    owner_id = (
+        VoiceSession.objects.filter(call_sid=call_sid).values_list("user_id", flat=True).first()
+    )
+    if owner_id is None:
+        # Not recorded yet (the status callback can lag the browser) or an unattributed call.
+        # The SID is Twilio-generated and unguessable; once a session names an owner it is enforced.
+        return not VoiceSession.objects.filter(call_sid=call_sid, user__isnull=False).exists()
+    return owner_id == user.pk or is_admin(user)
+
+
+class ActivityFeedConsumer(AsyncJsonWebsocketConsumer):
+    """
+    A user's live activity feed. Joins ONLY ``feed-<own user id>``: the id comes from the
+    authenticated scope, never from the URL or from anything the client sends, and
+    everything the client sends is ignored. Anonymous or inactive users are refused (4401).
+    """
+
+    async def connect(self):
+        user = self.scope.get("user")
+        if user is None or not user.is_authenticated or not getattr(user, "is_active", False):
+            await self.close(code=4401)
+            return
+        from .sync import feed_group_name  # noqa: PLC0415
+
+        self.group_name = feed_group_name(user.pk)
+        await self.channel_layer.group_add(self.group_name, self.channel_name)
+        await self.accept()
+
+    async def disconnect(self, close_code):
+        group = getattr(self, "group_name", None)
+        if group:
+            await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def receive_json(self, content, **kwargs):
+        pass
+
+    async def feed_event(self, event):
+        await self.send_json({"type": "activity", "event": event["event"]})
+
+
 class VoiceTranscriptConsumer(AsyncJsonWebsocketConsumer):
     """
     Authenticated WebSocket that relays live voice transcript turns to the browser.
@@ -241,6 +287,12 @@ class VoiceTranscriptConsumer(AsyncJsonWebsocketConsumer):
         user = self.scope.get("user")
         if user is None or not user.is_authenticated:
             await self.close(code=4001)
+            return
+
+        # A call's transcript belongs to the user who made it. Without this any signed-in
+        # user who learned a call SID could listen to someone else's live call.
+        if not await _may_view_call(user, self.call_sid):
+            await self.close(code=4003)
             return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
@@ -314,6 +366,11 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
         from django.conf import settings as django_settings
 
         expected_token = getattr(django_settings, "VOICE_RELAY_TOKEN", "")
+        if not expected_token and getattr(django_settings, "VOICE_RELAY_REQUIRE_TOKEN", True):
+            # Production must not accept an unauthenticated relay socket.
+            logger.error("VOICE_RELAY_TOKEN is not set - refusing ConversationRelay connection")
+            await self.close(code=4001)
+            return
         if expected_token:
             query_string = self.scope.get("query_string", b"").decode()
             params = dict(pair.split("=", 1) for pair in query_string.split("&") if "=" in pair)
@@ -377,7 +434,7 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
             utterance = msg.get("voicePrompt", "").strip()
             if not utterance:
                 return
-            logger.info("ConversationRelay prompt [%s]: %r", self._call_sid, utterance)
+            logger.info("ConversationRelay prompt [%s]: %d chars", self._call_sid, len(utterance))
             await self._handle_prompt(utterance)
 
         elif msg_type == "interrupt":
@@ -448,6 +505,13 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
             from skills.voice_launch import consume_launch_context
 
             self._active_workflow = await database_sync_to_async(consume_launch_context)(user, launch_key)
+            run_id = (self._active_workflow or {}).get("run_id")
+            if run_id and self._agent_session_id:
+                # The skill's private lookups (made when it was launched) belong to this call, so they
+                # show as cards in the session. Their contents never reach the model.
+                from agents import private_results
+
+                await database_sync_to_async(private_results.attach_run_to_session)(run_id, self._agent_session_id)
         self._timezone = await load_user_timezone(user)
 
         # Create a Conversations thread to persist the full voice transcript.
@@ -590,7 +654,7 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
         """
         run_id = (self._active_workflow or {}).get("run_id")
         result, record = await dispatch_confirmed(
-            pending.tool_name, pending.arguments, self._user,
+            pending.tool_name, pending.arguments, self._user, session_id=self._agent_session_id,
             **({"skill_run_id": run_id} if run_id else {}),
         )
         self._state.clear()
@@ -615,6 +679,11 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
             f"Acknowledge briefly and stop."
         )
 
+    async def _speak_server_utterance(self, text: str) -> None:
+        """One complete utterance the server composed itself (text frame, then terminator)."""
+        await self.send(text_data=json.dumps({"type": "text", "token": text, "last": False}))
+        await self.send(text_data=json.dumps({"type": "text", "token": "", "last": True}))
+
     async def _speak_once(self, text: str) -> None:
         """Send one complete utterance: the text, then its terminator."""
         await self.send(text_data=json.dumps({"type": "text", "token": text, "last": False}))
@@ -637,6 +706,7 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
             skill_inventory=self._skill_inventory,
             tz_name=self._timezone,
             active_workflow=self._active_workflow,
+            session_id=self._agent_session_id,
         )
         spoken_parts: list[str] = []
         usage: dict = {}
@@ -659,6 +729,16 @@ class ConversationRelayConsumer(AsyncWebsocketConsumer):
                     await self.send(text_data=json.dumps({
                         "type": "text", "token": "", "last": True,
                     }))
+                elif event.kind == "private_result":
+                    # Customer data was found. The SERVER says so (counts only) and the rows wait in the
+                    # session; Claude is not involved and never hears this line.
+                    await self._speak_server_utterance(event.text)
+                    spoken_parts.append(event.text)
+                elif event.kind == "server_speak":
+                    # Read aloud by the server from a private result. Spoken, never added to the model's
+                    # history or stored: the transcript keeps a placeholder.
+                    await self._speak_server_utterance(event.text)
+                    spoken_parts.append("[Private data was read aloud to the caller.]")
                 elif event.kind == "usage":
                     usage = event.payload or {}
         except Exception as exc:  # noqa: BLE001

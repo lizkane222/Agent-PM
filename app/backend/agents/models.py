@@ -1,5 +1,7 @@
 """Models for tracking agent runs, tool calls, and conversation history."""
 
+import uuid
+
 from django.contrib.auth import get_user_model
 from django.db import models
 
@@ -182,3 +184,49 @@ class TokenAlert(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["user", "day", "level"], name="uniq_token_alert_per_day")]
         ordering = ["-day", "-created_at"]
+
+
+# ── Private results ─────────────────────────────────────────────────────────────────────
+
+
+class StoredPrivateResult(models.Model):
+    """
+    Customer and people data a tool retrieved on the user's behalf, kept out of Claude.
+
+    A tool that touches customer or people data returns a ``PrivateResult`` (see
+    ``agents/private_results.py``). ``MCPServer.dispatch`` stores it here and hands the model only a
+    handle (id, title, row count, column labels). The rows are shown to the user directly (chat stream
+    frame, REST) and can be transformed or exported server-side without ever entering a prompt. The only
+    road to the model is ``send_private_result_to_claude``, which needs the live user's approval.
+
+    Owner-only (no admin widening) and short-lived: ``expires_at`` is created_at + PRIVATE_RESULT_TTL_DAYS
+    and the row is purged on read and by a daily Celery task.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="private_results")
+    session = models.ForeignKey(
+        AgentSession, null=True, blank=True, on_delete=models.CASCADE, related_name="private_results",
+    )
+    message = models.ForeignKey(
+        AgentMessage, null=True, blank=True, on_delete=models.SET_NULL, related_name="private_results",
+    )
+    run = models.ForeignKey(
+        "skills.SkillRun", null=True, blank=True, on_delete=models.SET_NULL, related_name="private_results",
+    )
+    title = models.CharField(max_length=200)
+    kind = models.CharField(max_length=60, blank=True)
+    account_label = models.CharField(max_length=200, blank=True)
+    source_tool = models.CharField(max_length=100, blank=True)
+    columns = models.JSONField(default=list)
+    rows = models.JSONField(default=list)
+    row_count = models.PositiveIntegerField(default=0)
+    truncated = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self) -> str:  # never the rows
+        return f"PrivateResult {self.pk} ({self.row_count} rows)"

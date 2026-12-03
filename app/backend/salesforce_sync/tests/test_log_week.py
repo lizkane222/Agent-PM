@@ -607,7 +607,7 @@ class TimeLoggedActivityTest(LogWeekTestBase):
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch("realtime.sync._get_sync_client", return_value=None)
+        patcher = mock.patch("realtime.sync.get_channel_layer", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.project = self.sf_project()
@@ -642,3 +642,74 @@ class TimeLoggedActivityTest(LogWeekTestBase):
             with self.assertRaises(CloudCoachError):
                 self._write()
         self.assertFalse(AgentActivityEvent.objects.filter(event_type="calendar_event.time_logged").exists())
+
+
+class FiledProjectTest(LogWeekTestBase):
+    """Events already filed under an account-page project are categorized automatically."""
+
+    def setUp(self):
+        super().setUp()
+        from team.models import TeamMember
+
+        self.account.team_members.add(TeamMember.objects.create(full_name="Liz", email="liz@x.com", user=self.user))
+
+    def project(self, name="Phase", sf="a0BFILED0000001", **kw):
+        return AccountProject.objects.create(account=self.account, name=name, sf_project_id=sf, **kw)
+
+    def only_entry(self):
+        plan = plan_week(self.user, MONDAY)
+        self.assertEqual(len(plan.entries), 1)
+        return plan.entries[0]
+
+    def test_event_project_fk_beats_the_account_fallback(self):
+        self.project("Explicit", "a0BEXPLICIT00001", position=0)
+        filed = self.project("Filed", "a0BFILED0000001", position=5)
+        self.event(account=self.account, project=filed)
+        self.assertEqual(self.only_entry().project_sf_id, "a0BFILED0000001")
+
+    def test_meeting_id_on_a_project_files_the_event(self):
+        self.project("Explicit", "a0BEXPLICIT00001", position=0)
+        self.project("Filed", "a0BFILED0000001", position=5, meeting_ids=["recMEET1"])
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        self.assertEqual(self.only_entry().project_sf_id, "a0BFILED0000001")
+
+    def test_meeting_on_a_goal_rolls_up_to_the_parent_project(self):
+        goal = self.project("Goal", "", kind="goal", meeting_ids=["recMEET1"])
+        self.project("Parent", "a0BPARENT0000001", goal_ids=[str(goal.pk)])
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        self.assertEqual(self.only_entry().project_sf_id, "a0BPARENT0000001")
+
+    def test_orphan_goal_falls_back_to_the_account_project(self):
+        self.project("Goal", "", kind="goal", meeting_ids=["recMEET1"])
+        self.project("Explicit", "a0BEXPLICIT00001")
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        self.assertEqual(self.only_entry().project_sf_id, "a0BEXPLICIT00001")
+
+    def test_filed_project_without_a_cloud_coach_id_falls_back(self):
+        self.project("Local", "", meeting_ids=["recMEET1"])
+        self.project("Explicit", "a0BEXPLICIT00001")
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        self.assertEqual(self.only_entry().project_sf_id, "a0BEXPLICIT00001")
+
+    def test_manual_assignment_still_wins(self):
+        self.project("Filed", "a0BFILED0000001", meeting_ids=["recMEET1"])
+        manual = self.sf_project(name="Manual", sf_id="a0BMANUAL0000001")
+        LogTimeDayAssignment.objects.create(user=self.user, date=MONDAY, project=manual)
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        entry = self.only_entry()
+        self.assertEqual(entry.project_sf_id, "a0BMANUAL0000001")
+        self.assertEqual(entry.source, "manual")
+
+    def test_a_project_of_another_account_is_ignored(self):
+        other = Account.objects.create(company_name="Other")
+        AccountProject.objects.create(account=other, name="Theirs", sf_project_id="a0BOTHER0000001", meeting_ids=["recMEET1"])
+        self.project("Explicit", "a0BEXPLICIT00001")
+        self.event(account=self.account, agentpm_airtable_id="recMEET1")
+        self.assertEqual(self.only_entry().project_sf_id, "a0BEXPLICIT00001")
+
+    def test_a_project_the_user_cannot_see_is_ignored(self):
+        other = Account.objects.create(company_name="Hidden")
+        hidden = AccountProject.objects.create(account=other, name="Hidden", sf_project_id="a0BHIDDEN0000001", meeting_ids=["recMEET1"])
+        self.project("Explicit", "a0BEXPLICIT00001")
+        self.event(account=self.account, agentpm_airtable_id="recMEET1", project=hidden)
+        self.assertEqual(self.only_entry().project_sf_id, "a0BEXPLICIT00001")

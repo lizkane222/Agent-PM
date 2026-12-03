@@ -1,11 +1,12 @@
 import { render, screen } from "@testing-library/react";
 import { describe, it, expect, beforeEach } from "vitest";
+import { http, HttpResponse } from "msw";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import AuthCallbackPage, { readTokensFromHash } from "../AuthCallbackPage";
-import { getAccessToken, getRefreshToken } from "../../lib/auth";
+import { server } from "../../test/msw-server";
+import AuthCallbackPage from "../AuthCallbackPage";
+import { clearTokens, getAccessToken } from "../../lib/auth";
 
-function renderAt(hash: string) {
-  window.history.replaceState(null, "", `/auth/callback${hash}`);
+function renderPage() {
   return render(
     <MemoryRouter initialEntries={["/auth/callback"]}>
       <Routes>
@@ -18,35 +19,33 @@ function renderAt(hash: string) {
 }
 
 describe("AuthCallbackPage", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("stores the token pair from the fragment and goes home", async () => {
-    renderAt("#access=AAA&refresh=RRR");
+  beforeEach(() => clearTokens());
+  it("exchanges the refresh cookie for an in-memory access token and goes home", async () => {
+    let sent: { body: unknown; header: string | null } | null = null;
+    server.use(
+      http.post("/api/v1/auth/token/refresh/", async ({ request }) => {
+        sent = { body: await request.json(), header: request.headers.get("x-requested-with") };
+        return HttpResponse.json({ access: "AAA" });
+      })
+    );
+    renderPage();
     expect(await screen.findByText("home")).toBeInTheDocument();
     expect(getAccessToken()).toBe("AAA");
-    expect(getRefreshToken()).toBe("RRR");
+    expect(sent).toEqual({ body: {}, header: "AgentPM" });
+    expect(JSON.stringify({ ...localStorage })).not.toContain("AAA");
   });
 
-  it("scrubs the tokens from the address bar", async () => {
-    renderAt("#access=AAA&refresh=RRR");
-    await screen.findByText("home");
-    expect(window.location.hash).toBe("");
+  it("ignores any token placed in the URL fragment", async () => {
+    window.history.replaceState(null, "", "/auth/callback#access=URLTOKEN&refresh=URLREFRESH");
+    renderPage();
+    expect(await screen.findByText("login page")).toBeInTheDocument(); // default handler: no cookie -> 401
+    expect(getAccessToken()).toBeNull();
+    window.history.replaceState(null, "", "/");
   });
 
-  it("sends the user back to login with a fixed error when the fragment is missing", async () => {
-    renderAt("");
+  it("sends the user back to login when the cookie is missing or dead", async () => {
+    renderPage();
     expect(await screen.findByText("login page")).toBeInTheDocument();
     expect(getAccessToken()).toBeNull();
-  });
-
-  it("does not sign in on a half-formed fragment", async () => {
-    renderAt("#access=AAA");
-    expect(await screen.findByText("login page")).toBeInTheDocument();
-    expect(getAccessToken()).toBeNull();
-  });
-
-  it("parses the fragment", () => {
-    expect(readTokensFromHash("#access=a&refresh=b")).toEqual({ access: "a", refresh: "b" });
-    expect(readTokensFromHash("")).toBeNull();
   });
 });

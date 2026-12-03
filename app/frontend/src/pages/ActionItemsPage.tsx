@@ -12,6 +12,7 @@ import { useCommentMenuItem } from "../components/comments/commentMenuItem";
 import type { AccountProject } from "../types/accounts";
 import type { ActionItemAttachment, ActionItemDependency, AirtableActionItem, AirtableAccount, TeamMember, UserProfile } from "../types";
 import { addLog } from "../lib/appLog";
+import { actionItemAccountPayload } from "../lib/accountIds";
 import { logActionItemUpdate, changedActionItemFields } from "../lib/actionItemLog";
 import { convertActionItemToEvent, restoreConversion } from "../hooks/useConvert";
 import { useLogGlow } from "../hooks/useLogGlow";
@@ -69,6 +70,8 @@ import RichTextMentionEditor from "../components/shared/RichTextMentionEditor";
 import UrlPillInput from "../components/shared/UrlPillInput";
 import { useSlackLinkAutosave } from "../hooks/useSlackLinkAutosave";
 import PinnedSkillsSection from "../components/skills/PinnedSkillsSection";
+import SensitiveText from "../components/shared/SensitiveText";
+import { actionItemMarkId } from "../hooks/useSensitiveMarks";
 
 // Unified account shape used in the kanban accounts zone.
 // Airtable accounts get prefix "at-", app accounts get prefix "app-".
@@ -1720,7 +1723,7 @@ function KanbanCard({
           <CollapseChevron collapsed />
         </button>
         <p className="flex-1 min-w-0 truncate text-xs font-semibold text-[var(--twilio-navy)]">
-          {item.task || <span className="italic opacity-50">Untitled</span>}
+          {item.task ? <SensitiveText resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} /> : <span className="italic opacity-50">Untitled</span>}
         </p>
         <span className={`shrink-0 text-[10px] font-semibold uppercase px-1 py-0.5 rounded whitespace-nowrap ${STATUS_COLORS[statusKey] ?? STATUS_COLORS["Open"]}`}>
           {statusLabel(statusKey)}
@@ -2099,7 +2102,7 @@ function KanbanCard({
           </div>
         </div>
         <p className="text-xs font-medium text-[var(--twilio-navy)] leading-snug line-clamp-2">
-          {item.task || <span className="italic opacity-50">Untitled — click to edit</span>}
+          {item.task ? <SensitiveText resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} /> : <span className="italic opacity-50">Untitled — click to edit</span>}
         </p>
         {item.account_name && (
           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded-full w-fit max-w-full truncate">
@@ -2752,7 +2755,7 @@ function StatusBoardView({
                   )}
                   <div className="flex-1 min-w-0 flex flex-col gap-1.5">
                     <p className="text-sm text-[var(--twilio-navy)] leading-snug">
-                      {item.task || <span className="italic opacity-40">Untitled</span>}
+                      {item.task ? <SensitiveText resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} /> : <span className="italic opacity-40">Untitled</span>}
                     </p>
                     <div className="flex flex-wrap gap-1.5 items-center">
                       <span className={`text-[11px] font-semibold px-2 py-0.5 rounded ${STATUS_PILL_COLORS[item.priority] ?? "bg-gray-100 text-gray-600"}`}>
@@ -2838,7 +2841,7 @@ function StatusBoardView({
                     )}
                     <div className="flex-1 min-w-0 flex flex-col gap-1.5">
                       <p className="text-sm text-[var(--twilio-navy)] leading-snug">
-                        {item.task || <span className="italic opacity-40">Untitled</span>}
+                        {item.task ? <SensitiveText resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} /> : <span className="italic opacity-40">Untitled</span>}
                       </p>
                       <div className="flex flex-wrap gap-1.5 items-center">
                         <span className={`text-[11px] font-semibold px-2 py-0.5 rounded ${STATUS_PILL_COLORS[item.priority] ?? "bg-gray-100 text-gray-600"}`}>
@@ -2983,7 +2986,7 @@ function DueDateView({
                     />
                   )}
                   <p className="text-sm font-semibold text-[var(--twilio-navy)] leading-snug line-clamp-2">
-                    {item.task || <span className="italic opacity-40">Untitled</span>}
+                    {item.task ? <SensitiveText resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} /> : <span className="italic opacity-40">Untitled</span>}
                   </p>
                   {item.account_name && (
                     <p className="text-[11px] font-medium text-[var(--twilio-navy)] opacity-60 truncate">{item.account_name}</p>
@@ -3533,7 +3536,7 @@ export default function ActionItemsPage() {
     setAllItems((prev) => prev.map((i) => {
       if (!i.airtable_id.startsWith("local-")) return i;
       if ((zones[i.airtable_id] ?? "unstaged") !== "unstaged") return i;
-      return { ...i, account: acc?.id ?? null, account_name: acc?.name ?? null };
+      return { ...i, ...actionItemAccountPayload(acc) };
     }));
   }
 
@@ -3552,8 +3555,7 @@ export default function ActionItemsPage() {
     return {
       id: 0,
       airtable_id: id,
-      account: acc?.id ?? null,
-      account_name: acc?.name ?? null,
+      ...actionItemAccountPayload(acc),
       task: "",
       task_details: "",
       status: "Open",
@@ -3921,7 +3923,7 @@ export default function ActionItemsPage() {
     }
 
     const updates: Partial<AirtableActionItem> = acc
-      ? { account_name: acc.name, account: acc.id }
+      ? actionItemAccountPayload(acc)
       : { account_name: null, account: null };
     // The per-user Admin workspace is private to its assignee, so filing a card there has
     // to name one — an unassigned Admin item is shared with everyone.
@@ -4067,7 +4069,7 @@ export default function ActionItemsPage() {
       const acc = reassign && accountKey !== "none" ? accounts.find((a) => a.key === accountKey) : null;
       const updates: Partial<AirtableActionItem> = {
         status: "Done",
-        ...(acc ? { account_name: acc.name, account: acc.source === "airtable" ? acc.id : null } : {}),
+        ...(acc ? actionItemAccountPayload(acc) : {}),
       };
       setAllItems((prev) => prev.map((i) => i.airtable_id === resolvedId ? { ...i, ...updates } : i));
       if (!resolvedId.startsWith("local-")) {
@@ -4761,7 +4763,7 @@ export default function ActionItemsPage() {
       {editItem && !editItem.airtable_id.startsWith("local-") && (
         <ActionItemModal
           item={editItem}
-          accountId={accounts.find((a) => a.name === editItem.account_name)?.id}
+          // No id: `accounts` mixes AirtableAccount and app ids; the modal wants a Django Account id. The artifact picker resolves it by name.
           teamMembers={teamMembers}
           onClose={() => setEditItem(null)}
           onUpdated={handleItemUpdated}

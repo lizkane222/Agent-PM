@@ -86,6 +86,10 @@ All data-fetching hooks are built on `useResource<T>` in `src/hooks/useResource.
 | `useSkillRuns` | `hooks/useSkillRuns.ts` | `SkillRunRow[]` — the Console's skill runs |
 | `useAgentSkillList` | `hooks/useAgentSkillList.ts` | `AgentSkill[]` the caller can see |
 | `useAccountProjects` | `hooks/useAccountProjects.ts` | `AccountProject[]` — every project **and goal** (`kind`) the caller can see, one request; `setActionIds` moves action items |
+| `useArtifactNotes` | `hooks/useArtifactNotes.ts` | `ArtifactNote[]` — notes and threaded replies on one artifact (flat list, `parent` ids); `addNote` / `editNote` / `removeNote` |
+| `useArtifactPreview` | `hooks/useArtifactPreview.ts` | The server's description of one artifact file (`GET /accounts/artifacts/<id>/preview/`) — one object, **not** `useResource` |
+| `useSensitiveMarks` | `hooks/useSensitiveMarks.ts` | `SensitiveMark[]` for one record (screen-share masking) — shared store `lib/sensitiveStore.ts`, **not** `useResource` |
+| `useActionItemList` | `hooks/useActionItemList.ts` | `AirtableActionItem[]` from `/airtable/action-items/` for a `params` object — silent reloads on the `actionItemsUpdated` broadcast (`loading` is first-load only), `updateFields` / `updateStatus` / `remove` / `create` (refetch + re-throw, `local-*` ids never sent). Not the zones/kanban hook: `useActionItems` + `useActionItemZones` (zero consumers) stay for ActionItemsPage's out-of-scope draft protocol |
 
 ---
 
@@ -209,6 +213,8 @@ are binding for every session; the 2026-10-19 session-log entry explains why eac
 | `agents/rest_bridge.py` | Calls the app's real REST view in-process as the user |
 | `agents/record_tools.py` | Create/read/update tools for user-facing records. **No deletes.** |
 | `agents/people_tools.py` | Colleague lookup, availability, invites |
+| `agents/private_results.py` | Customer/people data kept out of Claude: `PrivateResult`, `finalize_sync` (the dispatcher's hook), handles, transforms, CSV, the deny-list backstop |
+| `agents/data_tools.py` | Server-side data tools: `list_account_people`, `query_account_records`, `transform_private_result`, `describe_private_result`, `export_private_result`, `send_private_result_to_claude`, `read_private_result_aloud` |
 | `salesforce_sync/agent_tools.py` | Cloud Coach tools |
 | `realtime/voice_policy.py` | `VOICE_CONFIRM_TOOLS`: the spoken confirmation gate for voice |
 | `pages/ClaudeSkillsPage.tsx` | The "Agent Capabilities" cards (`AGENT_SKILL_DEFS`) |
@@ -227,6 +233,11 @@ Tools in a module other than `mcp_server.py` register from an `AppConfig.ready()
    Cloud Coach push). **Do not** reimplement a permission rule, touch the ORM to write a
    user-facing record, or widen what a view allows. If the app's UI cannot do it, the agent
    cannot either; changing that is a product decision, not a tool change.
+   **A tool body may not write through the ORM at all** (no `.create/.save/.update/.delete/
+   get_or_create/bulk_*`, no raw SQL, and no import of `write_back` / `write_week` / the meeting-notes
+   scanner): `agents/tests/test_no_direct_db_writes_in_tools.py` discovers every tool module from the
+   source (no hand-kept list) and fails the build. Its `ALLOWED` dict holds the only exceptions, each
+   with a reason (today: the Twilio SMS and call sends); an entry that stops matching code fails too.
 3. **Read tools must scope by user unconditionally.** Never write `if user:` before an owner
    filter. `dispatch` already refuses a call with no signed-in user; the filter must not be the
    thing deciding whether it applies.
@@ -235,7 +246,7 @@ Tools in a module other than `mcp_server.py` register from an `AppConfig.ready()
    or any tool that leaves the platform (SMS, call, email, invite, third-party write), requires
    asking the user first, then adding it to `CONFIRM_REQUIRED` / `OUTBOUND_TOOLS` in
    `tool_policy.py` **and** `VOICE_CONFIRM_TOOLS` in `realtime/voice_policy.py`.
-5. **Declare the tool properly:** `@mcp_server.tool(group=..., skill_safe=..., schema=...)` with a
+5. **Declare the tool properly:** `@mcp_server.tool(group=..., data_class=..., skill_safe=..., schema=...)` with a
    one-line docstring (it is the description Claude sees) and a complete `input_schema`.
    `dispatch` validates against that schema and **rejects unknown keys**, so every argument the
    function accepts must be in `properties`, with `enum`, `minimum`/`maximum`, `maxLength` and
@@ -260,10 +271,57 @@ Tools in a module other than `mcp_server.py` register from an `AppConfig.ready()
     (`core/settings.py`), not in a tool. A tool that can be slow needs an entry in
     `AGENT_TOOL_TIMEOUTS`.
 
+### Private data: customer and people data never reaches Claude — BINDING
+
+The owner's rule: *Claude skills, chat and voice may trigger backend calls that retrieve customer or people data,
+but that data must not be sent through Claude.* "Print every email address on the Siemens account" is done by the
+server and shown to the user; the model learns only "14 rows". Reasons and design are in the 2026-11-23 log entry.
+
+What counts as private: customer contacts (name, role, email, notes), Twilio teammates' contact details
+(email, additional emails), meeting notes and summaries (Gong/Zoom, scheduler notes), account notes, contact
+notes, comments, calendar attendee lists and teammates' busy times, artifact descriptions on customer accounts,
+Gmail and Slack content. The user's OWN action items and reminders are not private and stay readable.
+
+Rules:
+
+1. **Declare `data_class` on every tool** (`public` / `private` / `mixed` / `dynamic`, see `agents/private_results.py`).
+   `agents/tests/test_data_classification.py` iterates the live registry and fails the build for a tool that declares
+   none; its `EXPECTED` map is the reviewed classification, so changing a class is a deliberate edit.
+2. **A private read returns a `PrivateResult`** (or is declared `private` / `mixed` with `private_fields`).
+   `MCPServer.dispatch` calls `private_results.finalize_sync` on every result of every surface, stores it
+   (`StoredPrivateResult`: owner only, `PRIVATE_RESULT_TTL_DAYS`, row/size caps) and gives the model only a handle:
+   id, title, row count, column labels. Never a value, a sample row or a per-value count. A deny-list backstop
+   (`BACKSTOP_KEYS`) strips contact fields from any other tool's result and logs the tool name, so a forgetful new
+   tool still cannot leak an address. Fail closed: if the filter itself errors the result is withheld.
+3. **The only road to the model is `send_private_result_to_claude`**, in `CONFIRM_REQUIRED` and
+   `VOICE_CONFIRM_TOOLS`, never `skill_safe`. Every send is the live user's approval of THAT send (the prompt shows
+   title, row count, columns). Chat approval must come from a LATER user message that is a clear yes
+   (`SAME_TURN_APPROVAL_FORBIDDEN`, `user_affirmed`): the model cannot take the token from the refusal and redeem it in
+   the same turn. A saved skill may request a read, never grant one. An approved send writes an audit event
+   (`private.sent_to_model`: ids and counts only) and its rows are redacted from `ToolCall`, the activity feed and the
+   skill Console (`redact_for_log`).
+4. **Never log or store a value outside `StoredPrivateResult`.** No value in `AgentActivityEvent`, `ToolCall`,
+   `SkillRunEvent`, `logger` output, exception text or a tool title. Titles come from names the user typed.
+5. **Skills:** `@#--all-meeting-notes-` / `all-account-notes-` / `all-artifacts-` lookups become private results owned by
+   the runner and tied to the run; the prompt carries `<private_data id=... />` tags only, and staged `data_parts` never
+   hold private content. Voice scripts name the result ids, never the content.
+6. **Voice:** the server, not Claude, says "I found N ... and put them in your chat session"; `read_private_result_aloud`
+   speaks capped rows straight to TTS and the model receives a placeholder. Neither line enters the model's history.
+7. **Keep the canary tests green** (`agents/tests/test_private_chat.py`, `realtime/tests/test_private_voice.py`,
+   `skills/test_private_skill_runs.py`): they seed an account whose every value is a unique string, record every request
+   the fake model client receives, and fail if any string appears. A new tool that needs customer data must work the
+   same way; do not route around it, and never add a tool that returns private rows as a model-visible value.
+
+User-facing contract (the chat UI is built on it): stream frame `\x00PRIVATE_RESULT:{json}\x00` (same framing as
+`TOKEN_USAGE`), stream frame `\x00CONFIRMATION_REQUIRED:{"tool", "private_send": {...}}\x00`,
+`GET /agents/sessions/<id>/private-results/`, `GET|DELETE /agents/private-results/<id>/`,
+`GET /agents/private-results/<id>/export/?fmt=csv`. All owner-only (no admin widening), `Cache-Control: no-store`.
+
 ### Required tests for every tool change
 
 | What you change | Tests required |
 |---|---|
+| New tool or changed result that touches customer/people data | `data_class` declared and listed in `EXPECTED` (`test_data_classification.py`); a canary assertion that no value reaches the model |
 | New or changed tool | A test through `mcp_server.dispatch(...)` (not the function directly) in `agents/tests/`: happy path, **a user acting on another user's record is refused**, and the arguments the schema forbids are refused |
 | New tool that reaches a third party | The third party is patched; assert nothing is sent when unconfirmed, and that an upstream error does not appear in the result |
 | New `skill_safe` / `CONFIRM_REQUIRED` / `OUTBOUND_TOOLS` membership | Update `EXPECTED_SKILL_SAFE` (`test_mcp_catalog.py`) or the `EXPECTED` set (`realtime/tests/test_voice_policy.py`) in the same change |
@@ -4191,7 +4249,7 @@ extracted into pieces: the old ProfilePage (and its fixed left rail, stats row, 
 list) is replaced; its unique behaviours that survive are pinned-by-me skills (now merged into
 the skills section) and the server-side `assigned_to_me` action-item filter (the old client-side
 filter dropped items beyond the first 20). The role comes from `getTitleRole(profile.title)`, not
-the URL. `/build` links were pointed at the real `/edit-preview`. Section choices persist
+the URL. `/build` links were pointed at the real `/layouts`. Section choices persist
 (`profileVisibleSections-v1`). **Not carried over:** the old stats row and "Quick Open" doc grid
 (RolePage already has the quick-create links). `RolePage.test.tsx` and the old
 `ProfilePage.test.tsx` are merged into one file.
@@ -5557,3 +5615,505 @@ condition); 2 frontend tests. **Daphne must be restarted** for the new route and
 - Prompt index capped at 8 parts; when the skill's own instructions alone exceed the chat cap the run returns a warning
   instead of a prompt that cannot be sent. The other raw-`fetch` chat sites (`ChatPage`, `ThreadChatPanel`, `AccountDetailPage`)
   were not changed.
+
+
+---
+
+### 2026-11-12 — One calendar action-items sidebar, and `useActionItemList` under it
+
+**Why.** The sidebar users saw was a local function inside `pages/CalendarPage.tsx`; a diverged copy in
+`components/calendar/ActionItemsSidebar.tsx` was kept alive only by tests and by source-text parity tests. Every page also
+fetched action items by hand into its own state.
+
+**Hook** — `hooks/useActionItemList.ts` (24 tests, written first and green before any consumer changed): `useActionItemList(params, {enabled, broadcast, debounceMs})`
+on `useResource`, keyed by the *contents* of `params`; tolerates a bare array or a DRF envelope. `loading` is true only until the first
+result for the current params; `refreshing` covers every in-flight request, so a reload never blanks a page (the 2026-08-19 bug). The
+`actionItemsUpdated` broadcast triggers a 250 ms-debounced reload, skipped when the hook's own mutation already refetched after that broadcast.
+Mutations wait for the server, `refetch()`, and re-throw; no optimistic updates in the hook. Pages that want one keep it in their own state.
+
+**Sidebar** — extracted into `components/calendar/ActionItemsSidebar.tsx` (default export, props `expandItemId`, `colors?`, `accountFilter?`, `onDropToast?`) and
+imported by CalendarPage, which lost ~800 lines (local sidebar, card, `OccurrencesList`, the `CalPill*` helpers, `BLANK_FORM`). Live behaviour won: accent colors,
+account filter, deleting also removes the item's `work_tracking` blocks, `htmlToPreviewText`, accounts `page_size=500`. **Visible additions** (the stale copy's tested
+features, now on the real sidebar): right-click menu (Edit / Mark Done / Copy / Comment / Export tray / Delete), comment preview on cards. The old `activeTimers` prune is dropped:
+that localStorage key has no writer since Live Tracking became server-owned.
+Optimistic edits (delete, account drop, create, reminder) sit in the component on top of the hook's data and fall away when fresh data arrives.
+`CalendarPage.test.tsx` mocks `useExportTray` (the provider is mounted by `App`). `sidebarOrderingParity.test.ts` is replaced by `ActionItemsSidebarStructure.test.ts`
+(CalendarPage imports the component and defines no local copy; the one file keeps every ordering/modal-only assertion). `ActionItemsSidebarBehaviour.test.tsx` (6) covers props, silent reload and delete.
+
+**Adopted the hook:** `ProfilePage` In Progress list (own refresh cadence kept, hook broadcast off), `CreateEventModal` account items,
+`ArtifactsPanel` action-item attachments, CalendarPage Log Time `allActionItems`.
+
+**Left as-is, deliberately.** `ActionItemsPage` (`local-*` draft protocol, out of scope) and therefore `hooks/useActionItems.ts` + `useActionItemZones.ts` (zero consumers, tested, kept);
+`AccountDetailPage` (out of scope; its local ArtifactsPanel copy and kanban load stay); `DashboardPage` (one `Promise.all` over four entities with a single loading flag and an optimistic
+status flip with revert); `MeetingDetail`, CalendarPage's by-id lookup (imperative lookups inside handlers, not lists); `hooks/useAccountDetail.ts` (zero consumers, chained load).
+Mutation-only sites (`KanbanCard`, `ActionItemCard`, `AccountsSidebar`, `useSlackLinkAutosave`, `lib/actionItemAssign.ts`) keep calling `airtableApi` because each logs/patches locally.
+
+**Left open.** Not seen in a real browser: the sidebar's right-click menu and comment previews are new on the live calendar sidebar.
+
+
+
+---
+
+### 2026-11-13 — Sensitive text: hide a line or a selection for screen sharing, shared on the server
+
+Display-only masking (the data stays stored and readable via the API and exports; a screen-share aid, not access control).
+- Backend app `sensitive` (migration `sensitive/0001`): `SensitiveMark(resource_type, resource_id str, field, text, line_key, fingerprint, created_by)`;
+  `GET|POST /api/v1/sensitive/marks/`, `DELETE …/marks/<id>/`. Visibility = `sensitive/visibility.py::can_see` (delegates to
+  `comments.views._user_can_see_resource`, adds contacts, notes, projects/goals, meeting notes, applets, public items, team members, comments);
+  invisible/unknown record -> the same 404. Text <= 2000, <= 200 marks per record, batch <= 500 ids. The activity event carries the record label only.
+- Frontend: `lib/sensitiveStore.ts` (batched, 60s stale re-read), `hooks/useSensitiveMarks.ts`, `components/shared/SensitiveText.tsx` (read-only text/HTML),
+  `SensitiveEditable.tsx` (wraps an editor; a hidden field shows a mask + "Show to edit"), `sensitiveMenu.tsx` / `sensitiveRecent.ts` / `sensitiveContext.ts`.
+  The shared `ContextMenu` appends the hide entries automatically when the right-click landed on a `SensitiveText`.
+- Wrap new text-bearing record fields in `<SensitiveText resourceType resourceId field text|html />`; an editor in `<SensitiveEditable>`.
+
+
+---
+
+### 2026-11-13 — Artifact preview overlay: Esc, every file type, screenshot fallback, notes + comments sidebar
+
+**What was asked.** Esc closes the preview; a preview for all file types (with a user-supplied screenshot
+when none can be rendered); Comments and Notes in the sidebar with history, threaded replies and the
+create-action-item / reminder / meeting / copy buttons; show every record the artifact is linked to.
+
+**Key discovery.** The page had its own copy of `ArtifactViewer` (`AccountDetailPage.tsx`) that had drifted
+from the shared one (it had the edit rail but **no Escape handler**). The local copy is **deleted**; the page
+renders `components/account/ArtifactViewer.tsx` with the same props, so there is one overlay to maintain.
+`comments` already had the `artifact` resource type and its visibility rule, and `sensitive` already knew
+`artifact`, so no comments migration was needed.
+
+**Backend (`accounts`, migration `0030_artifact_preview_image_and_notes`).**
+- `AccountArtifact.preview_image` (screenshot) + read-only `preview_image_url`; `ArtifactNote` model.
+- `GET /accounts/artifacts/<id>/preview/` (`accounts/artifact_preview.py`): stdlib/python-docx parsing under hard
+  limits (25 MB refuse, 512 KB text, 200x50 tables, 500 archive entries, 5 sheets, 100 slides, 8 s budget,
+  zip-bomb and DOCTYPE/ENTITY refusal). Never raises, never returns exception text. Visible to whoever can see
+  the artifact (account team, owner, uploader, Admin with the staff view); anything else is 404.
+- `POST|DELETE /accounts/artifacts/<id>/preview-image/`: PNG/JPEG/GIF/WebP sniffed from the bytes, never SVG, 10 MB;
+  the stored name comes from the sniffed type, not the client. Edit rule = the artifact update rule (uploader, or
+  `_staff_sees_all`); someone who can see but not edit gets 403, an invisible artifact 404.
+- `/accounts/artifact-notes/` (`ArtifactNoteViewSet`): list needs `?artifact=` or `?artifact__in=`; create (visible
+  artifact only), PATCH by the author only (html is re-sanitized, `text` derived, artifact/parent immutable), DELETE by
+  the author or an Admin (`core.mixins.is_admin`), replies cascade. Flat list with `parent` ids and `reply_count`
+  (frontend builds the tree, any depth).
+- `used_in_map(..., user=None)` gained reminders: the caller's **own** reminders whose `links` contain the artifact
+  (4 queries total regardless of counts, test-guarded). Reminders can now link to an artifact:
+  `scheduler/reminder_links.py` has `artifact` in `LINK_TYPES` (visible = `_artifacts_visible_to`), so the reminder
+  link picker offers "Artifact" (a small visible addition, needed so a reminder made from a note can link back).
+- `sensitive/visibility.py`: `artifact_note` registered (visible iff its artifact is).
+
+**Frontend.**
+- `components/account/artifactPreview/` (`classify.ts`, `RemotePreview`, `LinkPreview`, `PreviewFallback`,
+  `ScreenshotPicker`, `index.tsx` with `renderArtifactPreview`), `ArtifactSidebar`, `ArtifactNotesPanel`,
+  hooks `useArtifactNotes` / `useArtifactPreview`. `ArtifactDetailsRail` got an `embedded` mode.
+- `NoteBulletActions` / `NoteActionTooltip` take an optional `source` (an artifact): the action item gets
+  `task_details` "From artifact: <name>", `references`, and an attachment link (`source_artifact`), the reminder gets
+  `links:[artifact]`, the meeting gets `artifact_ids` + the artifact's account; `onLinked` adds the new record to the
+  sidebar's "Used in" at once. `eventId` is now optional. `InlineCommentThread` gained `renderActions`, `heading`,
+  `listClassName` (comments reuse the existing thread, composer and `useComments`).
+
+**Decisions.**
+- *Esc rule* (`escapeAction`, exported and tested): ignore if the event is `defaultPrevented` or comes from an open
+  `role=menu|listbox|alertdialog`, `[data-esc-layer]`, or a nested `role=dialog`; if focus is in a text field **with
+  text in it** the first Esc only blurs the field (a half-written note is never lost), the next closes; else close.
+  Focus moves to the overlay on open and returns to the previous element on close.
+- *No third-party viewers.* Office/text/CSV/HTML/archives are parsed by our own backend, so files never leave the
+  platform and no cross-origin fetch of media is needed (the API and `/media/` are different origins in dev).
+  Images/PDF/video/audio use the file URL in native tags (SVG via `<img>` only; the PDF frame is not sandboxed because
+  browsers' PDF viewers do not run in a sandboxed frame). HTML runs in `sandbox=""` with `srcDoc` (re-sanitized).
+  Links are a card; only Google Docs/Sheets/Slides/Drive can be embedded, **after a click**, as `/preview` URLs.
+- *Notes vs comments.* Notes are a new artifact feature (rich text, any reply depth, collapsible chains); comments are
+  the shared comment system (one reply level, per its existing convention). Both appear as tabs with counts.
+- Legacy binary Office (`.doc/.xls/.ppt`), compressed tars and unknown types have no safe stdlib parser and fall back
+  to the "Add a screenshot" state.
+- The old "omits the details panel when there is nothing to show" test was changed: the sidebar is now always present.
+- Admin without the staff-view override can see an artifact's comments (comments use raw `is_staff`) but not its notes
+  (`_staff_sees_all`); not unified here.
+
+**Verified.** Backend: new `accounts/tests/test_artifact_preview.py`, `test_artifact_notes.py`; frontend 3270/3270
+(66 in `ArtifactViewer.test.tsx`, 6 hook, classify/tree/embed, 4 page tests), `tsc` and `npm run build` clean.
+Sabotage-checked: defaultPrevented guard, draft-blur rule, comment actions, threading.
+**Daphne must be restarted** (new routes `artifact-notes/`, `artifacts/<id>/preview/`, `preview-image/`). Dev DB migrated
+(`accounts.0030`), backup `/tmp/db.sqlite3.pre-artifact-sidebar`. Not exercised in a real browser (PDF/video playback,
+real clipboard paste, drag from the desktop, layout of the 360 px sidebar).
+
+
+
+---
+
+### 2026-11-13 — Artifact discussion audience; open decisions deferred
+
+**Decided (this session).** An artifact's notes and comments are one conversation with one audience:
+everyone who can see the artifact reads and writes both, and every Admin (by access level) does too, not
+only an Admin who switched the staff data view on. Notes use `accounts.views._artifacts_for_discussion`;
+comments' `_user_can_see_resource` accepts `is_admin` for the `artifact` type. Before, an Admin with the
+staff view off saw an artifact's comments but not its notes. Tests: `DiscussionAudienceTests` in
+`accounts/tests/test_artifact_notes.py` (sabotage-checked).
+
+**Deferred — we will decide these at a later time** (the owner chose not to decide now; do not treat any
+of them as approved, and do not implement them without asking):
+1. **Calendar sidebar right-click menu and comment previews.** The extracted
+   `components/calendar/ActionItemsSidebar.tsx` merged in the old copy's menu (Edit, Mark Done/Reopen,
+   Copy task name, Comment, Export tray, Delete) and comment previews on cards. That is a visible change
+   from the live sidebar. Keep, or remove to restore the previous look.
+2. **Shared cache.** `core/settings.py` has no `CACHES`, so every cache-based guard (the Google sync lock,
+   agent tool rate limits, chat confirmation tokens, the DRF throttle) is per process. The sync double-insert
+   was fixed without the cache (rows are claimed before the Google call), but the guards stay per process.
+   Options: (a) Redis, which the repo already needs for Celery. It needs its own database number and key
+   prefix, fail-closed behaviour for confirmation tokens and the guest-notification limits, fail-open for
+   the sync lock, and tests staying on the in-memory cache. (b) A database-backed lock for the sync only.
+3. **`?meeting=<id>` deep links on the account page.** `AccountDetailPage.tsx` has no code that reads the
+   parameter (the 2026-08-07 entry says it does; the committed file does not). Meeting chips and pin-note
+   links still reach the account page but do not open the meeting panel.
+4. **Unused hooks.** `hooks/useActionItems.ts` and `hooks/useActionItemZones.ts` have no consumers outside
+   their tests (only each other). They hold the zones logic the Action Items page would need if its
+   `local-*` draft protocol is ever migrated. Remove, or keep for that migration.
+5. **README deployment notes.** No AWS or Twilions deployment document exists in this repo (`README.md` has a
+   short "CORS / Deployment" section; `app/backend/Procfile` is written for Railway). Facts that hold anywhere,
+   for whoever writes it: Redis is required for Celery; the worker and beat must both run, beat exactly once;
+   Daphne has no autoreload; run migrations before the new code; `GOOGLE_WEBHOOK_BASE_URL` must be a public
+   HTTPS URL; keep `GOOGLE_GUEST_NOTIFICATIONS` governance as in "Outbound communication governance".
+   The AWS-specific steps need the platform team's input.
+
+**Also noticed, not acted on.** `DashboardPage` links with an Airtable account id (`/accounts/${acct.id}` on an
+`AirtableAccount`), which looks like an older mismatch. A few loading-state tests (`AccountDetailPage`,
+`ActionItemsPage`, `RemindersPage`, `TokenBudgetsPanel`) fail occasionally in a full run under load and pass
+alone; they are timing-sensitive, not broken.
+
+
+---
+
+### 2026-11-16 — Action items on the calendar appeared twice: stale Celery next to the new one
+
+**Cause (from the data).** Each pair is two `CalendarEvent` rows with the same `agentpm_airtable_id` and
+start: one `origin=agentpm` (the drop) and one `origin=google` (pulled back), with two `sync.push_new`
+inserts ~1s apart in `GoogleWriteLog`. `_push_new_agentpm_events` already claims a row with a conditional
+UPDATE, but a **stale Celery worker + beat from Nov 11, running pre-fix code**, were still alive beside the
+new ones: `npm run agent-pm`'s `pkill` matched the absolute celery path only. `app/scripts/stop-celery.sh`
+now matches by working directory and runs from `npm run agent-pm`. The original app runs the same
+`core.celery` module and must never be touched; the script must keep matching by this checkout's cwd.
+
+**Second line of defence (pull).** `_sync_google_calendar` (`integrations/views.py`) no longer imports a
+Google event that carries our private marker (`agentpm_airtable_id`) when this user already has a row with the
+same `agentpm_airtable_id`, calendar and start MINUTE but a different, fully linked `google_event_id`
+(`_original_for_twin`). It deletes the extra Google event through `google_calendar_gateway.delete_by_id`
+(source `sync.dedupe_twin`, `sendUpdates="none"`, audited; never emails) and keeps the linked row. Never the
+original (a `claiming:` row is not an original, since the incoming event may be that very insert); unmarked
+Google events are untouched; different start minutes are separate schedulings; capped at
+`MAX_TWIN_DELETES_PER_SYNC` (20); a gateway failure is logged and both rows are kept (clean up with the command).
+
+**Existing duplicates.** `manage.py dedupe_agentpm_calendar_twins` (dry run by default; `--commit`,
+`--username`). Keeps the `origin=agentpm` row, deletes the twin's Google event via the gateway, then the local
+row; keeps the row if Google fails; skips `claiming:` rows; never deletes every row of a group. Review the dry
+run before `--commit`: pairs from September or earlier may be old restored rows rather than this bug.
+
+**Frontend.** The calendar's native drop listener (`CalendarPage.tsx`) now detaches whatever it attached;
+before, the retry path could leave a listener behind so a re-run attached a second one, and a real drag
+(whose `dataTransfer` id persists) would then POST twice. Guard tests in `CalendarPage.test.tsx`
+("single-fire"): one drop is one POST, globals are cleared, a second drop with no new drag does nothing, and
+no `new Draggable(` exists (FullCalendar's `drop` would otherwise also fire).
+
+**Operational rule.** After pulling backend changes run `npm run agent-pm`, then confirm exactly one beat:
+`ps aux | grep 'celery.*beat'`.
+
+
+---
+
+### 2026-11-18 — Calendar rows held twice for one Google occurrence: single -> recurring leaves a plain-id row
+
+**Cause.** An event first imported as a single event (id `abc`) that later became a recurring series is
+returned by the sync (`singleEvents=True`) as `abc_<YYYYMMDDTHHMMSSZ>`. The old plain-id row is left behind
+(the incremental sync never removes rows by absence), so one occurrence exists twice, sometimes with two meeting
+stubs (`agentpm_airtable_id`). Seen on lizkane's rows 14733/14814, 14734/14821, 1509/11662. In Google the plain id is the
+recurring master whose own start is the first occurrence.
+
+**What changed (DB only; no Google call anywhere, gateway/invite gate untouched).**
+- `scheduler/event_merge.py::merge_master_into_instance(master, instance, dry_run=False) -> MergeReport` keeps the
+  INSTANCE row and deletes the master after moving: FK children found through `_meta.related_objects`
+  (MeetingNote, ActionItem.source_event, ActionItemTimeSession), comments and sensitive marks keyed `calendar_event`,
+  `Reminder.links`, and the `CalendarEventAccountLink` uid. Scalar state moves only where the kept row has none
+  (account, project, reminder, references, artifact_ids); `attended` non-null wins (both set and different: master's, reported);
+  `invite_sent` OR, `invited_emails` union (never loses "already invited"). If both rows carry different meeting links the one
+  whose AirtableMeeting has gong/zoom notes or expected topics (or whose event has notes) wins, else the older row's; the
+  loser is reported as an orphan stub and **no AirtableMeeting is ever edited or deleted**. Uses `.update()` so `updated_at` is
+  not bumped (echo-loop guard). Refuses: different owner/start minute, id not `master + "_" + date suffix`, blank or `claiming:`
+  id, `work_tracking`/`reminders` calendars. One transaction.
+- `manage.py merge_recurring_master_rows [--username NAME] [--commit]`: DRY RUN by default; idempotent; only verified pairs.
+- Pull guard in `_sync_google_calendar`: when a newly created instance carries `recurringEventId` and this user already has a row
+  with that id, the merge runs (capped by `MAX_MASTER_MERGES_PER_SYNC = 20`; failure logged and non-fatal, both rows kept).
+  `_original_for_twin`, `_push_new_agentpm_events` and the `updated_at=now` pinning are untouched.
+- Tests: `scheduler/tests/test_event_merge.py`, `integrations/tests/test_master_merge_guard.py` (patched gateway asserts no Google
+  call); sabotage-checked (guard disabled, FK re-pointing removed).
+
+**NOT fixed, on purpose (finding).** Some duplicates are real duplicate events in Google, verified read-only: two series named
+"Segment/Festival - Weekly Training Call" (different master ids, same iCalUID; the Nov 6 one created by lkane@twilio.com with organizer
+Chloe Edler; the older one, created Aug 15, was truncated UNTIL 2026-08-25 on 2026-11-17) whose Tuesday instances through Nov 3 and Nov 24
+all still exist and are confirmed; and two "Team sync - Segment PS team" series both confirmed on the same Mondays. The app made no
+Google write when the Nov 6 series was created. These are not sync artifacts: the user decides which to keep. Do not delete or merge them.
+
+**Left open.** `--commit` has not been run on the dev DB. Orphan meeting stubs are reported, not removed. Other JSON `references`
+that embed an event pk (e.g. on AirtableMeeting or comments) are not rewritten.
+
+
+---
+
+### 2026-11-18 — Log Time: meetings and calendar events auto-file under their account-page project
+
+Before, only action items were auto-filed (via `AccountProject.action_ids`). Now every listed row is.
+
+**Resolver** — `lib/logTimeProjects.ts` (pure, 16 tests): `buildProjectIndex(accountProjects)` ->
+`{byRecord, byProjectId}`, then `filedProjectForActionItem(id, index)` / `filedProjectForEvent(event, index)`.
+Sources: action item -> `action_ids`; meeting -> `meeting_ids` (Airtable meeting id; a calendar event is that
+meeting when `CalendarEvent.agentpm_airtable_id` equals it); event -> `CalendarEvent.project` FK first, then
+the meeting link; a work_tracking block's `agentpm_airtable_id` is its action item, so `action_ids` covers it.
+A goal (`kind: "goal"`) resolves to the project whose `goal_ids` lists it; an orphan goal resolves to nothing;
+a goal is never a parent (no cycles). An id in several projects/goals goes to the first by `position`, then `id`.
+Pass one account's projects only; an FK to a project outside that list is ignored. The older
+`projectForActionItem` in `logTimeRows.ts` is left in place (still tested), no longer used by the panel.
+
+**Panel** (`CalendarPage.tsx`, `autoProjectsForDay` / `effectiveItemAssignments`): row key (`i::<id>` / `e::<id>`)
+-> pill, derived on every render from `accountProjects`, so late-arriving events or projects just work and
+nothing is written to localStorage. Precedence **manual > dismissed > auto**: a manual placement (including an
+explicit unassign, stored as 0) is never overridden; a dismissed auto project (`suppressedAutoProjects`) is not
+re-added and its rows return to "Unassigned"; a project dragged onto the day by hand is reused, not duplicated.
+Only rows the panel already lists (attended, non-zero, not all-day/cancelled/reminder, not removed, this
+account) are categorized. Note: on a day with only ONE project every row counts toward it, as before, so a
+dismissed project's rows only visibly return to "Unassigned" when two or more projects remain.
+
+**Server parity** — `salesforce_sync/log_week.py::_filed_project` (called in `plan_week` after the manual
+assignment rule and before the account-name fallback): `CalendarEvent.project`, else the project/goal whose
+`meeting_ids` holds `agentpm_airtable_id` (goal -> parent via `accounts/project_links.py::top_level_project` /
+`resolve_record_project`, which `project_for_record` now shares). Must be the event's own account, one the
+user can see, and carry an `sf_project_id`; otherwise it falls through. No role check, same as an explicit
+`sf_project_id`. 8 tests in `FiledProjectTest`. **Not done server-side:** action items (work_tracking blocks are
+excluded from `plan_week` entirely, so there is nothing to resolve; the panel sends them as `entries`).
+
+**Left out.** No fetch of the account's `AirtableMeeting` rows: an event whose meeting row has a different id
+from the one filed (a same-named recurring sibling the drop did not group) is not matched by name. No API
+shapes changed. Not seen in a real browser.
+
+
+---
+
+### 2026-11-18 — Two account id spaces: nothing is filed by a bare id any more
+
+**The bug.** There are two account id spaces. `AirtableAccount.id` is what an action item's `account`
+FK holds. `accounts.Account.id` (Django) is a different number series; accounts that exist only in the
+app (each user's "Admin" workspace, Django 18) carry a Django id. The calendar's `allAccountsRef`,
+`AccountsSidebar` and the event-link flow merge both kinds into one list, so an action item made for
+"Admin" was sent with `account: 18` and filed under AirtableAccount 18 = GoodInside (item
+`recPExUJR9niEFKmM`, "Slack / Email", 2026-11-18). Every request returned 200/201.
+
+**Rule: send the name; send an id only when it is an AirtableAccount pk.**
+- `lib/accountIds.ts` — `AccountOption {id, name, source: "airtable" | "app"}`, `airtableAccountOption`,
+  `appAccountOption`, and the payload helpers `actionItemAccountPayload(selected)` (id only for
+  `source === "airtable"`, name always), `airtableAccountPayload(id, name)` (for props that are by
+  contract an AirtableAccount pk, e.g. `airtableAccountId`) and `accountNameOnlyPayload(name)`.
+  `accountOptionKey` gives a React key / form value unique across both spaces.
+- Applied at: CalendarPage create-event dialog, AccountsSidebar drop, EventDetailPanel (both copies) and
+  ActionItemsSidebar account drops (the drag carries `calendarDragAccountId_source`), MeetingDetail ×3,
+  AccountNoteRow, NoteActionTooltip, AccountDetailPage ×2, ActionItemsPage (blank items, drops),
+  `useActionItems`, `useConvert` (a `CalendarEvent.account` is a Django id: name only).
+- `key={a.id}` collided (React "two children with the same key `18`"): CreateEventModal's results list and
+  its contact-account `<select>` and AccountsSidebar's drag/drop highlight now key on `accountOptionKey`.
+
+**Backend guards** (additive, no response-shape change; `airtable_sync/account_mirror.py`, `views.py`):
+the NAME wins when id and name disagree (create, `/fields/`, and now the generic PATCH/PUT) and the
+override is logged at WARNING (ids and names only); an `account` id that does not exist is a 400 with a
+fixed message that does not echo the id; an id with no name is accepted if it resolves (it cannot be
+verified). `_require_account_membership` treats the shared Airtable "Admin" row as every user's own
+workspace (no Django Account carries its `airtable_id`, so the membership join could never pass for an Admin
+without the staff view). Nothing else is widened; assigned Admin items stay private to their assignee.
+The agent tools pass names only and have no id argument (`create_action_item` resolves a name against
+`AirtableAccount`; the schema rejects `account`); a dispatch test pins "Admin" filing under ADMIN.
+
+**Regression net.** `src/lib/__tests__/accountIdSpaces.test.ts` scans non-test source and fails on
+`account: <expr>.id` or an inline `account:` key inside `createActionItem` / `updateActionItemFields` /
+`updateFields` / `createItem` calls. Its allow-list names the Django-Account writes (tickets, projects/goals).
+
+**Data finding (read-only, on a copy of the dev DB).** Certain: "Slack / Email" (`recPExUJR9niEFKmM`, filed
+under GoodInside, made for Admin) and its calendar event 14840, which also has a manual event link to
+GoodInside. Possible: `rec914mwOUDb1048l` "questions-libraries inquiring update" (GoodInside, Done, no trace
+of the intended account). 3 other event links under GoodInside belong to events that no longer exist. The
+activity log does not record the account an action item was created for, so older misfiles cannot be proven
+from the database. Nothing was changed.
+
+**Left open.** `CreateEventModal` still passes the list id to `accountsApi.listContacts` / `addArtifactLink` /
+`createContact`, which take a *Django* account id; for airtable-sourced entries that is the same bug class
+(contacts/artifacts filed under the wrong account). `AccountsSidebar` `onLink(account.id, …)` (event links via
+`/categorize/`) also sends a bare id, as does the create dialog's event link; the backend reads it as an
+AirtableAccount pk. Both need a name-resolving server path. `agents/mcp_server.py::create_action_item`
+writes through the ORM, not the REST bridge (pre-existing). **Daphne must be restarted** (`npm run agent-pm`).
+
+
+---
+
+### 2026-11-18 (2) — Two account id spaces: contacts, artifacts and event links closed
+
+The "left open" items of the entry above, fixed.
+- **Django ids for contacts/artifacts.** `lib/accountIds.ts` gained `AccountDirectory` (`buildAccountDirectory`, Django id by Airtable
+  record id and by *unique* lowercased name), `djangoAccountId(option, directory)` (app entry: its own id; airtable entry: record id,
+  then unique name; otherwise `null`, never a guess) and `ACCOUNT_NOT_RESOLVED_MESSAGE`. `AccountOption` carries `airtableRecordId`.
+  `CalendarPage` builds the directory from the one existing `accountsApi.listAccounts` fetch (replacing the name->id map; `resolveAccountId`
+  reads it) and passes it to `CreateEventModal`, which resolves before `listContacts` / `listArtifacts` / `createContact` / `addArtifactLink`;
+  unresolvable = no request plus a visible message. The event panel's artifact list/create resolves the linked account's NAME the same way
+  (the event link's `accountId` is an AirtableAccount pk). `ActionItemModal`'s `accountId` (a Django id for the artifact picker) was being fed an
+  AirtableAccount/mixed id by `CalendarPage`, `calendar/ActionItemsSidebar` and `ActionItemsPage`: the last two now omit it (the picker resolves
+  by name), `CalendarPage` uses the directory. "Duplicate event" re-uses the picker entry so it keeps its id space.
+- **Event links** (`POST /airtable/categorize/`): the server reads `account_id` as an AirtableAccount pk. The frontend sends it only for
+  `source === "airtable"` (`categorizeAccountPayload`), the name always; `linkEventToAccount(id, name, uid?, source?)` and every drop path
+  now carry the source (a caller that doesn't say sends the name only). Backend `set_manual_categorization` resolves through
+  `resolve_airtable_account` (name wins on mismatch, WARNING log) and raises `UnknownAccountError`; the view answers a fixed 400
+  (no echo) and changes nothing, so a nonexistent id/name can no longer save "no account" or wipe an existing link. Unlink
+  (`account_id: null`, no name) and category-only calls are unchanged.
+- **Sweep, not reachable from a mixed list:** meeting-notes `account` / `account_name` (callers are account pages: AirtableAccount id by
+  contract), `log-week` (name only), reminder `links` (ids come from the server's own link-options), calendar-event `account`
+  (never sent by the calendar), project/contact/artifact endpoints (called from account pages with a Django id), `MeetingDetail`'s
+  categorize (ids come from the server's own AirtableAccount list), the Google push (`accountName` only).
+- **Guard:** `accountIdSpaces.test.ts` also fails on a picker entry's raw `.id` / `.accountId` passed to `listContacts` / `createContact` /
+  `addArtifactLink` / `listArtifacts`, and on a bare `account_id:` in `categorizeEvent(` (allow-list with reasons: `MeetingDetail`,
+  dead `useEventAccountLinks`).
+- `agents/mcp_server.py::create_action_item` still writes through the ORM, not the REST bridge (breaks the MCP rule 2). Not rewritten here;
+  `agents/tests/test_account_linking.py::AppOnlyAccountNameTests` pins "Admin" -> the shared ADMIN AirtableAccount.
+- Existing misfiled contacts/artifacts/event links are NOT repaired; nothing in the data was changed. **Daphne must be restarted.**
+
+
+---
+
+### 2026-11-18 (3) — `repair_misfiled_accounts`: what can and cannot be repaired
+
+`manage.py repair_misfiled_accounts` (`airtable_sync`; dry run by default; `--commit`, `--username`, `--since`,
+`--kind links|artifacts|contacts|all`, `--verbose`). DB only: no Airtable, Google or Twilio call, nothing deleted.
+- **Event links are repaired** when the newest `Account "<name>" linked to event "<title>"` activity line for that
+  event (tied by `metadata.resource`, or by exact title + the link having been written within 2 minutes for old
+  lines, only if unambiguous) names an account that resolves, by name and read-only, to a different AirtableAccount
+  than the link holds. Compared by resolved account, not text, so renames ("Move Inc" -> "RDC (Move Inc)") are not
+  "misfiled". Skipped and listed: unresolvable/ambiguous name, a link changed after the log line (a later re-link
+  wins), recurring/series links, events owned by someone else. Each repair writes a `calendar.repaired` audit event.
+- **Artifacts are report-only.** `artifact.created` is written by the SERVER with the account it filed the artifact
+  under (`accounts/views.py`), i.e. the already-misfiled one, so it is not evidence of intent. Disagreement only
+  means "moved since", which may be deliberate. **Contacts** log nothing at all. Do not add repairs for either
+  without a real record of what the user chose (e.g. have the frontend log the chosen name).
+- Dev DB copy: 0 rows to repair. 49 links and 23 artifacts disagree only because the account was renamed (the logged
+  name no longer exists); the GoodInside misfiles from 2026-11-18 had already been fixed in the data.
+
+
+---
+
+### 2026-11-18 (3) — Agent tools may not write to the database: `create_action_item` now uses the endpoint
+
+**Why.** `create_action_item` built an `AirtableActionItem` with the ORM and called `push_action_item_create`
+itself, so the agent skipped the app's rules that `POST /airtable/action-items/` enforces (account
+membership, the shared "Admin" workspace, the assignment rule, reconciling account id and name). It was the
+last record-writing tool still doing this; the rest of CLAUDE.md already said to use the REST bridge.
+
+**Converted to the REST bridge** (all keep schema, description, group and `skill_safe`):
+- `create_action_item` -> `POST airtable/action-items/`. The spoken account name is fuzzy-matched among accounts the
+  caller can see (`GET accounts/accounts/`), and only the NAME is sent, never an id. "Admin" needs no list entry (every
+  user's own workspace). An unmatched name still saves under No Account but says so and returns the candidates (old
+  contract, never silent). Assignee: a named teammate goes as `String(TeamMember.pk)` and the endpoint applies
+  `can_assign`; unnamed means the caller, as before.
+- `invite_to_meeting` -> attendees saved by `PATCH scheduler/events/<id>/` with `send_invites` = the approval (absent = no),
+  then, only for an event that never reached Google, the existing `_push_to_google` through the gateway. Guest notification
+  governance is unchanged (the gateway and gate still decide).
+- `get_meeting_notes_from_email` -> `POST integrations/gmail/meeting-notes/`.
+- `log_time_week` / `preview_time_log_week` -> `POST salesforce/log-week/` (`dry_run` for the preview). Their catch-all
+  `str(exc)` handlers are gone, so no exception text reaches a tool result (rule 7).
+
+**Behaviour changes to know about.** A failed Airtable create now reports the endpoint's fixed message (error code
+`upstream_unavailable`) instead of Airtable's own reason text. Nothing is left behind either way.
+
+**Guard.** `agents/tests/test_no_direct_db_writes_in_tools.py` (AST scan, follows helpers the tool calls or hands to
+`sync_to_async` / `run_in_executor`), plus an import ban on out-of-module writers and a stale-entry check on `ALLOWED`.
+Sabotage-checked. Behaviour tests: `agents/tests/test_create_action_item_endpoint.py`.
+
+**Needs a Daphne restart** (`npm run agent-pm`) to run the new tool code.
+
+
+---
+
+### 2026-11-23 — Customer and people data never reaches Claude (private results)
+
+**Why.** Owner's rule: skills, chat and voice may trigger backend calls that retrieve customer or people data, but that
+data must not be sent through Claude. "Print every email address for everyone on the Siemens account (Twilio team and
+Siemens team)" needs no model to read anything. Before this, every read tool returned its rows as a `tool_result`, and
+skill lookups (`@#--all-meeting-notes-...`) pasted meeting notes, account notes and artifact text into the prompt.
+Owner decisions: (1) private = customer contacts and notes, Twilio teammates' contact details, meeting notes and
+summaries, account notes, comments, attendee lists, artifact descriptions, Gmail/Slack content; the user's OWN action
+items and reminders stay readable. (2) When a task truly needs Claude to read private text, **the user is asked each
+time** and nothing is sent until they approve that specific send.
+
+**What changed (backend only; `app/frontend` untouched except one capability card, below).**
+- `agents/private_results.py` (new), model `agents.StoredPrivateResult` (migration `agents/0006_private_results`; the
+  brief called it `PrivateResult`, which the dataclass tools return, so the model has the longer name). Owner only,
+  `PRIVATE_RESULT_TTL_DAYS` (7), caps `PRIVATE_RESULT_MAX_ROWS` 5000 / `_MAX_BYTES` 2 MB, purged on read and by the
+  daily Celery task `agents.purge_private_results`.
+- Every tool declares `data_class` (74 existing + 7 new). `MCPServer.dispatch` runs `finalize_sync` on every result:
+  `private` tools' records become a stored result, `mixed` tools lose their `private_fields` (a list-valued one leaves a
+  `<field>_count`), `dynamic` tools return `PrivateResult` objects, and a deny-list backstop strips contact keys from
+  everything else. The model sees `{private_result: {id, title, kind, row_count, columns (labels), truncated, note}}`.
+- `agents/data_tools.py` (new): `list_account_people`, `query_account_records`, `transform_private_result` (closed op set:
+  select/filter/dedupe/sort/limit/count_by/join_text/concat), `describe_private_result`, `export_private_result`,
+  `send_private_result_to_claude`, `read_private_result_aloud`. Reads only; records come through the REST bridge as the
+  user, accounts are resolved fuzzily among the caller's own.
+- Chat stream: `\x00PRIVATE_RESULT:{json}\x00` after the producing tool call, and `\x00CONFIRMATION_REQUIRED:{tool, private_send}\x00`
+  when `send_private_result_to_claude` asks. REST: `GET /agents/sessions/<id>/private-results/`,
+  `GET|DELETE /agents/private-results/<id>/`, `GET .../export/?fmt=csv` (formula-injection safe, `no-store`, owner only).
+- Skills: private lookup kinds become private results tied to the run; prompts carry `<private_data .../>` tags, voice
+  scripts carry result ids; `/run/` and `/voice-start/` return `private_results: [{id,title,row_count,kind}]`. A chat turn
+  that claims the run files them in the session and shows them.
+- Voice: the server speaks "I found N ... and put them in your chat session" and `read_private_result_aloud` text
+  straight to TTS (not in model history); the spoken yes gates `send_private_result_to_claude` and says how many rows
+  and of what kind. Results are filed under the call's `AgentSession`.
+- Capability card "Private Data" added to `AGENT_SKILL_DEFS` (`ClaudeSkillsPage.tsx`), required by
+  `test_skills_page_parity.py` because the voice-gated tool must be documented.
+
+**Key decisions and holes found while building.**
+- **The chat history a model receives is text only**, so the confirmation token (and the result id) from one turn are not
+  in the next. Without a fix the "ask, then yes" flow could never complete. (a) Each replayed assistant turn now carries a
+  one-line handle for the private results it produced (title, row count, column labels; never a value). (b) The approval is
+  also recorded server-side (`note_pending_approval`, keyed by user + tool + result id, not the model's wording of
+  `reason`), and is honoured only from a LATER turn whose user message is a clear yes (`user_affirmed`; a no anywhere wins).
+  This is the same weakness every other `CONFIRM_REQUIRED` tool has (the token is lost between requests); only this tool
+  was changed.
+- **The model must not approve itself.** `SAME_TURN_APPROVAL_FORBIDDEN`: a token issued and redeemed in one user turn is
+  refused, and so is one redeemed in a later turn whose message is not a yes. A saved skill may request a send
+  (`SKILL_ALWAYS_ALLOWED`) but never grants it.
+- The model-visible handle has no sample row and no per-value counts; the tool title and account label come from names the
+  user typed. Approved rows are redacted to a count in `ToolCall`, the activity feed and `SkillRunEvent`.
+- `private_data_approved_by_user` rows exist only in the one tool_result of the approved call.
+- Private kinds are never staged into `SkillRun.data_parts`, so `get_skill_run_data` needs no private-read gate.
+- The Gong/Zoom text was also reachable through `search_records` matching `gong_notes`; the result only names the meeting
+  (no notes), so it was left (it can still reveal that a word occurs in a summary).
+
+**Tests (each sabotage-checked: dispatch not filtering, same-turn guard, CONFIRM_REQUIRED membership, backstop, CSV
+neutralising, owner check, log redaction, voice events, skill pasting, history handles, the yes requirement).**
+`agents/tests/test_data_classification.py`, `test_private_results.py`, `test_data_tools.py`, `test_private_send.py`,
+`test_private_chat.py` (canary through the orchestrator and the real stream view), `test_private_endpoints.py`;
+`realtime/tests/test_private_voice.py`; `skills/test_private_skill_runs.py`. Existing tests that read private data
+through a tool (find_person, availability, email_person, contact/note/comment lists, keyword prompts) were rewritten
+to assert the new contract: the model gets a handle and the stored result holds the value.
+
+**Left open.**
+- **Restart Daphne and Celery** (`npm run agent-pm`) for the new routes, tools and the beat entry.
+- Not exercised: a real browser, a real model or a real call. The canary tests use fake clients.
+- `AirtableMeetingViewSet` does not scope meetings to the caller's accounts (any signed-in user can filter by account
+  name); the data tools avoid it by resolving the account among the caller's own first. Fixing the view is a separate change.
+- Customer contacts and Twilio teammates have no phone field, so `list_account_people` has no phone column.
+- A result the model transforms is owned and listed like any other; the user's cards pile up until they expire or delete them.
+
+
+---
+
+### 2026-12-02 — Security follow-ups: JWT cookie, no Twilio Sync, webhook throttle, Redis TLS, zod 4, AWS deploy files
+
+Follows the 2026-11-17 security review (PR #4). Read `DEPLOYMENT_AWS.md` (app-specific steps) beside `aws_hosting.md` (general playbook).
+
+- **JWTs.** The refresh token is an HttpOnly cookie `agentpm_refresh` (SameSite=Lax, Path `/api/v1/auth/`, Secure follows `DJANGO_COOKIE_SECURE`); the access token lives only in JS memory (`lib/auth.ts`). A cookie refresh/logout needs `X-Requested-With: AgentPM` and a trusted `Origin`; body-based refresh and `Authorization: Bearer` still work. Google sign-in no longer puts tokens in the URL. WebSockets still take the access token as `?token=` (browsers cannot set headers): scrub query strings from proxy logs. Existing sessions end once.
+  **Test trap:** tests that call `vi.resetModules()` get a fresh `lib/auth.ts`, so an in-memory token set by `storeTokens()` is lost. `test/setup.ts` seeds `globalThis.__TEST_ACCESS_TOKEN__`, which `getAccessToken()` reads only when `MODE === "test"` (dead code in production). A signed-out test calls `clearTokens()` first. Without a token every API call tries a cookie refresh first (an extra request).
+- **Twilio Sync is gone.** The activity feed uses `ws/activity-feed/` (`ActivityFeedConsumer`, group `feed-<user id>`, joined only for the authenticated user); `realtime/sync.py` publishes with `group_send` and never raises. `/realtime/sync-token/` now returns only a Voice grant. `twilio-sync` removed from the frontend (`npm audit --omit=dev`: 0 vulnerabilities). Tests that silenced Sync now patch `realtime.sync.get_channel_layer`.
+- **Webhooks** use their own throttle scope (`core/throttles.py::WebhookRateThrottle`, `WEBHOOK_THROTTLE_RATE`, 300/min per IP); login and OAuth callbacks stay on `anon`.
+- **Redis:** with DEBUG off the app refuses to start unless `REDIS_URL` is `rediss://` with a password (`REDIS_ALLOW_INSECURE=True` is a logged opt-out; `REDIS_PASSWORD` is accepted when the URL has none). Channels and Celery share the URL.
+- **`PUBLIC_BASE_URL`** (`core/public_url.py`) is the one externally visible origin: Twilio signature validation, the voice WebSocket URL, file URLs and the default `*_REDIRECT_URI`s use it. Required behind CloudFront (it strips `X-Forwarded-Proto`, so Django sees http).
+- **DATABASE_URL** is percent-decoded and `?sslmode=require` becomes connection options. **twilio-agent-pm-shared** is on zod 4.6.7 (dist rebuilt; 3 pre-existing jest failures in `formatters`/`getTitleRole`).
+- **Google sign-in state** is one cookie per attempt (`_state_cookie`), now expired after every callback outcome, so a state cannot be replayed (a concurrent edit had stopped deleting it; fixed with a test).
+- **AWS deploy files** (`buildspec.yml`, `deploy/aws/eb/`) follow the playbook: secrets go to `/opt/elasticbeanstalk/deployment/custom_env_vars` (not EB's env file), the Procfile hardcodes `DJANGO_SETTINGS_MODULE` and sources it, hooks log AWS errors and fail the deploy on a missing required secret, `.platform` hooks are `chmod +x`'d in the build. TLS/proxy settings are EB environment properties per profile (CloudFront / domain + ALB / plain HTTP), never constants in the repo.
+- **Left open:** per-process caches (rate limits, throttles, the Google sync lock) are not shared across instances; uploads are on local disk (`DJANGO_SERVE_MEDIA`) and public by URL; the access token is readable by XSS for 30 minutes; login/refresh JSON bodies still include `refresh` for non-browser clients; nothing was exercised on real AWS, a real browser, real Redis, or a real Twilio call. Daphne and Celery must be restarted.

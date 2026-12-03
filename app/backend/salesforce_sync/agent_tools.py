@@ -127,16 +127,21 @@ def _compact(report: dict) -> dict:
     }
 
 
-def _plan_sync(user, week_start: str, account_name: str) -> dict:
-    from .cloudcoach import parse_week_start
-    from .log_week import plan_week
+def _log_week(user, week_start: str, account_name: str, *, dry_run: bool) -> dict:
+    """POST /salesforce/log-week/ as the user: the app's own preview and write, never the ORM."""
+    from agents import rest_bridge
 
-    plan = plan_week(
-        user,
-        parse_week_start(week_start),
-        account_name=account_name or None,
-    )
-    return plan.as_dict()
+    body = {"dry_run": dry_run}
+    if (week_start or "").strip():
+        body["week_start"] = week_start.strip()
+    if (account_name or "").strip():
+        body["account_name"] = account_name.strip()
+    code, data = rest_bridge.call(user, "POST", "salesforce/log-week/", data=body)
+    return rest_bridge.check(code, data, action="log that week" if not dry_run else "preview that week")
+
+
+def _plan_sync(user, week_start: str, account_name: str) -> dict:
+    return _log_week(user, week_start, account_name, dry_run=True)
 
 
 def _lookup_sync(user, name: str) -> dict:
@@ -171,15 +176,7 @@ def _lookup_summary(query: str, matches: list[dict]) -> str:
 
 
 def _write_sync(user, week_start: str, account_name: str) -> dict:
-    from .cloudcoach import parse_week_start
-    from .log_week import plan_week, write_week
-
-    plan = plan_week(
-        user,
-        parse_week_start(week_start),
-        account_name=account_name or None,
-    )
-    return write_week(user, plan)
+    return _log_week(user, week_start, account_name, dry_run=False)
 
 
 def register(mcp_server) -> None:
@@ -187,7 +184,7 @@ def register(mcp_server) -> None:
     if "log_time_week" in mcp_server.list_tools():
         return
 
-    @mcp_server.tool(group="read", skill_safe=False, schema=PREVIEW_SCHEMA)
+    @mcp_server.tool(group="read", data_class="public", skill_safe=False, schema=PREVIEW_SCHEMA)
     async def preview_time_log_week(week_start: str = "", account_name: str = "") -> dict:
         """Preview what would be logged to Salesforce Cloud Coach for a week, without writing anything. Call this when the user asks how many hours they have, what their timesheet looks like, or which meetings can't be logged. Returns per-project hours plus counts of meetings that are skipped because they have no linked account, no Cloud Coach project, or are marked did-not-attend."""
         from agents.mcp_server import _current_user
@@ -195,44 +192,22 @@ def register(mcp_server) -> None:
         user = _current_user.get()
         if not user:
             return _NOT_AUTHORIZED
-        try:
-            report = await sync_to_async(_plan_sync, thread_sensitive=True)(
-                user, week_start, account_name
-            )
-        except ValueError:
-            return {"status": "error", "message": "week_start must be an ISO date like 2026-08-31."}
-        except Exception as exc:
-            logger.exception("preview_time_log_week failed: %s", exc)
-            return {"status": "error", "error": str(exc)}
+        # The endpoint's own refusals (bad week, Salesforce not connected) reach the agent as
+        # ToolPolicyError; anything else propagates to dispatch, which logs it and returns a fixed
+        # message - no exception text in a tool result.
+        report = await sync_to_async(_plan_sync, thread_sensitive=True)(user, week_start, account_name)
         return _compact(report)
 
-    @mcp_server.tool(group="create", skill_safe=False, schema=LOG_SCHEMA)
+    @mcp_server.tool(group="create", data_class="public", skill_safe=False, schema=LOG_SCHEMA)
     async def log_time_week(week_start: str = "", account_name: str = "") -> dict:
         """Log a week of calendar activity to Salesforce Cloud Coach as time entries. Call this when the user asks to log, submit, or file their time or timesheet for a week. Meetings with no linked account, no Cloud Coach project, or marked did-not-attend are skipped and reported back. Use preview_time_log_week first if the user wants to see the hours before anything is written."""
         from agents.mcp_server import _current_user
-
-        from .cloudcoach import CloudCoachError
 
         user = _current_user.get()
         if not user:
             return _NOT_AUTHORIZED
 
-        try:
-            result = await sync_to_async(_write_sync, thread_sensitive=True)(
-                user, week_start, account_name
-            )
-        except ValueError:
-            return {"status": "error", "message": "week_start must be an ISO date like 2026-08-31."}
-        except PermissionError:
-            return {
-                "status": "error",
-                "message": "Salesforce is not connected. Connect it from the Settings page first.",
-            }
-        except CloudCoachError as exc:
-            return {"status": "error", "message": str(exc)}
-        except Exception as exc:
-            logger.exception("log_time_week failed: %s", exc)
-            return {"status": "error", "error": str(exc)}
+        result = await sync_to_async(_write_sync, thread_sensitive=True)(user, week_start, account_name)
 
         return {
             **_compact(result),
@@ -240,7 +215,7 @@ def register(mcp_server) -> None:
             "written": result.get("logged", 0),
         }
 
-    @mcp_server.tool(group="read", skill_safe=False, schema=LOOKUP_SCHEMA)
+    @mcp_server.tool(group="read", data_class="public", skill_safe=False, schema=LOOKUP_SCHEMA)
     async def find_cloud_coach_project(name: str) -> dict:
         """Find a Salesforce Cloud Coach project by name and report whether the user is on it. Call this when the user asks whether a project exists, what its account or dates are, whether they are assigned to it, or what their role on it is — e.g. 'is there a Cloud Coach project called Autodesk Segment Sync', 'am I on the Acme rollout', 'what project should I log this to'. Matching is partial and case-insensitive."""
         from agents.mcp_server import _current_user

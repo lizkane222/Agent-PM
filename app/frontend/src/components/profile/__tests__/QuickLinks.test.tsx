@@ -45,7 +45,7 @@ describe("QuickLinks", () => {
     type("https://some-small-site.example.org/page"); fireEvent.keyDown(input(), { key: "Enter" });
     const imgs = screen.getAllByRole("img");
     expect(imgs[0].getAttribute("src")).toContain("gstatic.com");             // Google Sheets product icon
-    expect(imgs[1].getAttribute("src")).toContain("favicons");                // the site's own favicon
+    expect(imgs[1].getAttribute("src")).toMatch(/^https:\/\/[^/]+\/favicon\.ico$/);  // the site's own favicon, not a third-party service
     expect(imgs[1].getAttribute("src")).toContain("some-small-site.example.org");
   });
 

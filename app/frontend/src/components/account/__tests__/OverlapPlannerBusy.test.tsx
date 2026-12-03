@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../../test/msw-server";
 import OverlapPlanner from "../OverlapPlanner";
@@ -66,6 +66,43 @@ describe("OverlapPlanner busy exclusion", () => {
     fireEvent.click(chips[1]);
     expect(start()).toBe(dayStart + 13 * H);
     expect(end()).toBe(dayStart + 15 * H);
+  });
+
+  it("lists free times in clock order, morning first, even when a later one is wider", async () => {
+    availability({ "bo@twilio.com": [{ start: "2026-03-02T18:00:00Z", end: "2026-03-02T19:00:00Z" }] }); // LA 10-11
+    setup();
+    fireEvent.click(screen.getByRole("button", { name: BTN }));
+    const chips = await screen.findAllByRole("button", { name: /^Free: / });
+    expect(chips.map((c) => c.textContent)).toEqual([
+      "Free: Mon 9:00 AM - 10:00 AM PST", "Free: Mon 11:00 AM - 3:00 PM PST",
+    ]);
+  });
+
+  it("Copy All Timeslots copies every free slot in order; Multi-select copies only the picked ones", async () => {
+    const writeText = vi.fn(async (_t: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    availability({ "bo@twilio.com": [{ start: "2026-03-02T18:00:00Z", end: "2026-03-02T19:00:00Z" }] });
+    const { rerender } = setup();
+    type Mock = { mock: { calls: string[][] } };
+    const calls = (writeText as unknown as Mock).mock.calls;
+    fireEvent.click(screen.getByRole("button", { name: BTN }));
+    await screen.findAllByRole("button", { name: /^Free: / });
+    fireEvent.click(screen.getByRole("button", { name: "Copy All Timeslots" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const all = calls[0][0];
+    expect(all.match(/Available Meeting Times/g)).toHaveLength(1);   // one heading for all slots
+    expect(all.indexOf("9:00 AM - 10:00 AM")).toBeGreaterThan(-1);
+    expect(all.indexOf("11:00 AM - 3:00 PM")).toBeGreaterThan(all.indexOf("9:00 AM - 10:00 AM"));
+
+    rerender(<OverlapPlanner people={people} viewerZone="America/Los_Angeles" now={NOW} selectTimes />);
+    expect(screen.getByRole("button", { name: /^Copy Selected Times \(0\)/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /Free: Mon 11:00 AM/ }));
+    expect(screen.getByRole("button", { name: /^✓ Free: Mon 11:00 AM/ })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /^Copy Selected Times \(1\)/ }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    const picked = calls[1][0];
+    expect(picked).toContain("11:00 AM - 3:00 PM");
+    expect(picked).not.toContain("9:00 AM - 10:00 AM");
   });
 
   it("says there is no shared free time and names the nearest conflict", async () => {

@@ -90,7 +90,7 @@ def register(mcp_server) -> None:
     if "email_person" in mcp_server.list_tools():
         return
 
-    @mcp_server.tool(group="read", skill_safe=False, schema=EMAIL_PERSON_SCHEMA)
+    @mcp_server.tool(group="read", data_class="mixed", private_fields=('email', 'compose_url'), skill_safe=False, schema=EMAIL_PERSON_SCHEMA)
     async def email_person(person: str) -> dict:
         """Get a Gmail compose link addressed to a colleague. Sends nothing: the user opens the link and sends the email themselves. If the name is ambiguous or unknown it says so instead of guessing."""
         from agents.mcp_server import _current_user
@@ -103,7 +103,7 @@ def register(mcp_server) -> None:
             logger.exception("email_person failed")
             return {"status": "error", "error": "Could not look that person up."}
 
-    @mcp_server.tool(group="communicate", skill_safe=False, schema=LEAVE_NOTE_SCHEMA)
+    @mcp_server.tool(group="communicate", data_class="public", skill_safe=False, schema=LEAVE_NOTE_SCHEMA)
     async def leave_note_for(person: str, note: str) -> dict:
         """Leave a private note for a colleague. It is not shown on their public page; they are notified in the app. If the name is ambiguous or unknown nothing is sent."""
         from agents.mcp_server import _current_user

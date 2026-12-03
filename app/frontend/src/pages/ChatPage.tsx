@@ -19,6 +19,11 @@ import PageBuilder from "../components/pagebuilder/PageBuilder";
 import { getAccessToken, isTokenExpired, refreshAccessToken } from "../lib/auth";
 import { budgetBlockedMessage } from "../lib/tokenBudget";
 import type { AgentSession, SessionParticipant } from "../types";
+import type { PrivateResult, PrivateSendRequest } from "../types/agents";
+import PrivateResultCard from "../components/chat/PrivateResultCard";
+import PrivateSendPrompt, { type PrivateSendChoice } from "../components/chat/PrivateSendPrompt";
+import { usePrivateResults } from "../hooks/usePrivateResults";
+import { placeResults, readAgentStream, type StreamedReply } from "../lib/chatStream";
 import SlashSkillMenu from "../components/chat/SlashSkillMenu";
 import { useSlashSkills } from "../hooks/useSlashSkills";
 
@@ -31,15 +36,39 @@ interface DisplayMessage {
   timestamp: Date;
   /** Real usage for an assistant message (from the stream's usage frame or the stored row). */
   usage?: { input: number; output: number; costUsd?: string | undefined };
+  /** The stored message's id (absent while a reply is still streaming). */
+  id?: number | undefined;
+  /**
+   * Tables kept out of Claude that belong to this reply. Held in state only: never part of `content`,
+   * never sent back to the server, never written to storage.
+   */
+  privateResults?: PrivateResult[] | undefined;
+  /** Claude would have to read stored records: asks the user first. */
+  privateSend?: PrivateSendRequest | undefined;
+  privateSendDecision?: PrivateSendChoice | undefined;
 }
 
 /** Maps a stored API message onto what the page displays. */
-function toDisplayMessage(m: { role: string; content: string; created_at?: string; input_tokens?: number; output_tokens?: number; cost_usd?: string }): DisplayMessage {
+function toDisplayMessage(m: { id?: number; role: string; content: string; created_at?: string; input_tokens?: number; output_tokens?: number; cost_usd?: string }): DisplayMessage {
   const role = m.role === "tool_result" ? "assistant" : (m.role as "user" | "assistant");
   const usage = role === "assistant" && ((m.input_tokens ?? 0) > 0 || (m.output_tokens ?? 0) > 0)
     ? { input: m.input_tokens ?? 0, output: m.output_tokens ?? 0, costUsd: m.cost_usd }
     : undefined;
-  return { role, content: m.content, timestamp: new Date(m.created_at ?? Date.now()), ...(usage ? { usage } : {}) };
+  return { role, content: m.content, timestamp: new Date(m.created_at ?? Date.now()), ...(m.id !== undefined ? { id: m.id } : {}), ...(usage ? { usage } : {}) };
+}
+
+/** Puts what the stream has produced so far onto the reply that is still streaming. */
+function applyReply(prev: DisplayMessage[], r: StreamedReply): DisplayMessage[] {
+  const updated = [...prev];
+  const last = updated[updated.length - 1];
+  if (last?.isStreaming) {
+    updated[updated.length - 1] = {
+      ...last, content: r.content,
+      ...(r.cards.length ? { privateResults: r.cards } : {}),
+      ...(r.privateSend ? { privateSend: r.privateSend } : {}),
+    };
+  }
+  return updated;
 }
 
 const CONVERSATION_STARTERS = [
@@ -132,7 +161,14 @@ function ThinkingBubble() {
   );
 }
 
-function MessageBubble({ message }: { message: DisplayMessage }) {
+function MessageBubble({
+  message, onForgetResult, onPrivateSendDecision, decisionsDisabled,
+}: {
+  message: DisplayMessage;
+  onForgetResult?: ((id: string) => Promise<void>) | undefined;
+  onPrivateSendDecision?: ((choice: PrivateSendChoice) => void) | undefined;
+  decisionsDisabled?: boolean | undefined;
+}) {
   const isUser = message.role === "user";
   const [showUsage, setShowUsage] = useState(false);
   const time = message.timestamp.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
@@ -140,7 +176,9 @@ function MessageBubble({ message }: { message: DisplayMessage }) {
   const { text, attachments } = parseMessageAttachments(message.content);
   const usage = message.usage;
   const metaStyle = { fontSize: "0.6875rem", color: "var(--text-secondary, #888)" } as const;
-  return (
+  const cards = message.privateResults ?? [];
+  const hasExtras = cards.length > 0 || (!!message.privateSend && !!onPrivateSendDecision);
+  const row = (
     <div
       data-testid="chat-message"
       data-role={message.role}
@@ -189,6 +227,23 @@ function MessageBubble({ message }: { message: DisplayMessage }) {
             </button>
           )}
         </div>
+      </div>
+    </div>
+  );
+  if (!hasExtras) return row;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+      {row}
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginLeft: 36, minWidth: 0 }}>
+        {cards.map((r) => <PrivateResultCard key={r.id} result={r} onForget={onForgetResult} />)}
+        {message.privateSend && onPrivateSendDecision && (
+          <PrivateSendPrompt
+            request={message.privateSend}
+            decision={message.privateSendDecision}
+            disabled={decisionsDisabled}
+            onDecide={(c) => onPrivateSendDecision?.(c)}
+          />
+        )}
       </div>
     </div>
   );
@@ -898,6 +953,11 @@ export default function ChatPage() {
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [dropActive, setDropActive] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // Tables the agent kept out of Claude, for the open session. Cards that arrive in a live stream sit on
+  // their message; these fill in stored ones (reopened sessions, voice calls) and are matched by message id.
+  const privateResults = usePrivateResults(activeSessionId);
+  const refetchPrivateResultsRef = useRef<() => void>(() => {});
+  refetchPrivateResultsRef.current = privateResults.refetch;
   const wtsEndRef = useRef<HTMLDivElement>(null);
 
   // Load sessions on mount, restoring last viewed session.
@@ -1034,48 +1094,23 @@ export default function ChatPage() {
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body.");
 
-      const decoder = new TextDecoder();
-      let accumulated = "";
-      const TOKEN_SENTINEL = "\x00TOKEN_USAGE:";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-
-        // Extract token usage sentinel frames before appending to the displayed text.
-        const sentinelIdx = chunk.indexOf(TOKEN_SENTINEL);
-        const textChunk = sentinelIdx >= 0 ? chunk.slice(0, sentinelIdx) : chunk;
-        if (sentinelIdx >= 0) {
-          try {
-            const jsonStart = sentinelIdx + TOKEN_SENTINEL.length;
-            const jsonEnd = chunk.indexOf("\x00", jsonStart);
-            const raw = chunk.slice(jsonStart, jsonEnd >= 0 ? jsonEnd : undefined);
-            const usage = JSON.parse(raw) as { input_tokens: number; output_tokens: number; cost_usd?: string };
-            setSessionTokens(prev => ({
-              input: prev.input + (usage.input_tokens ?? 0),
-              output: prev.output + (usage.output_tokens ?? 0),
-            }));
-            const turnUsage = { input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0, costUsd: usage.cost_usd };
-            setMessages((prev) => {
-              const updated = [...prev];
-              const last = updated[updated.length - 1];
-              if (last && last.role === "assistant") updated[updated.length - 1] = { ...last, usage: turnUsage };
-              return updated;
-            });
-          } catch { /* ignore parse errors */ }
-        }
-
-        accumulated += textChunk;
-        setMessages((prev) => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last && last.isStreaming) {
-            updated[updated.length - 1] = { ...last, content: accumulated };
-          }
-          return updated;
-        });
-      }
+      const reply = await readAgentStream(reader, {
+        onUsage: (usage) => {
+          setSessionTokens(prev => ({
+            input: prev.input + (usage.input_tokens ?? 0),
+            output: prev.output + (usage.output_tokens ?? 0),
+          }));
+          const turnUsage = { input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0, costUsd: usage.cost_usd };
+          setMessages((prev) => {
+            const updated = [...prev];
+            const last = updated[updated.length - 1];
+            if (last && last.role === "assistant") updated[updated.length - 1] = { ...last, usage: turnUsage };
+            return updated;
+          });
+        },
+        onUpdate: (r) => setMessages((prev) => applyReply(prev, r)),
+      });
+      if (reply.cards.length) refetchPrivateResultsRef.current();
 
       setMessages((prev) => {
         const updated = [...prev];
@@ -1152,20 +1187,7 @@ export default function ChatPage() {
 
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body.");
-      const decoder = new TextDecoder();
-      let accumulated = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        accumulated += decoder.decode(value, { stream: true });
-        setWtsMessages((prev) => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last?.isStreaming) updated[updated.length - 1] = { ...last, content: accumulated };
-          return updated;
-        });
-      }
+      await readAgentStream(reader, { onUpdate: (r) => setWtsMessages((prev) => applyReply(prev, r)) });
 
       setWtsMessages((prev) => {
         const updated = [...prev];
@@ -1256,19 +1278,8 @@ export default function ChatPage() {
       if (!response.ok) throw new Error(`Server error ${response.status}`);
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body.");
-      const decoder = new TextDecoder();
-      let accumulated = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        accumulated += decoder.decode(value, { stream: true });
-        setMessages((prev) => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last?.isStreaming) updated[updated.length - 1] = { ...last, content: accumulated };
-          return updated;
-        });
-      }
+      const reply = await readAgentStream(reader, { onUpdate: (r) => setMessages((prev) => applyReply(prev, r)) });
+      if (reply.cards.length) refetchPrivateResultsRef.current();
       setMessages((prev) => {
         const updated = [...prev];
         const last = updated[updated.length - 1];
@@ -1349,6 +1360,20 @@ export default function ChatPage() {
     },
   };
   const removeAttachment = (a: ChatAttachment) => setPendingAttachments((prev) => prev.filter((x) => x.id !== a.id));
+  const placed = placeResults(messages, privateResults.data);
+
+  /**
+   * Delete on the server only. The card then reads "Removed" in place; refetching here would drop it
+   * from the list and make it vanish instead. The next session open lists what is really left.
+   */
+  const forgetPrivateResult = useCallback(async (id: string) => { await agentApi.deletePrivateResult(id); }, []);
+
+  /** The person's answer to "Send these records to Claude?": recorded on the prompt, then sent as their reply. */
+  function decidePrivateSend(index: number, choice: PrivateSendChoice) {
+    setMessages((prev) => prev.map((m, i) => (i === index ? { ...m, privateSendDecision: choice } : m)));
+    void sendMessage(choice === "send" ? "Yes, send those records to Claude." : "No, don't send those records to Claude.");
+  }
+
   const canSend = !isSending && (input.trim().length > 0 || pendingAttachments.length > 0);
 
   const composerAttachments = pendingAttachments.length > 0 && (
@@ -1578,10 +1603,20 @@ export default function ChatPage() {
                           </span>
                         </div>
                       )}
-                      <MessageBubble message={msg} />
+                      <MessageBubble
+                        message={{ ...msg, privateResults: placed.perMessage[i] ?? [] }}
+                        onForgetResult={forgetPrivateResult}
+                        decisionsDisabled={isSending}
+                        onPrivateSendDecision={(choice) => decidePrivateSend(i, choice)}
+                      />
                     </div>
                   );
                 })}
+                {placed.leftover.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8, marginLeft: 36 }}>
+                    {placed.leftover.map((r) => <PrivateResultCard key={r.id} result={r} onForget={forgetPrivateResult} />)}
+                  </div>
+                )}
                 {isSending && <ThinkingBubble />}
                 <div ref={messagesEndRef} />
               </div>

@@ -38,6 +38,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 from contextvars import ContextVar
@@ -207,7 +208,15 @@ CONFIRM_REQUIRED = frozenset({
     # it is not in OUTBOUND_TOOLS, but it is a message to someone else and a misheard name
     # would reach the wrong colleague — so it needs the same yes.
     "leave_note_for",
+    # The ONLY road from customer/people data to Claude (agents/private_results.py). Approving it is the
+    # user's decision about what a model may read, so it needs the same live yes as a text message.
+    "send_private_result_to_claude",
 })
+
+# Tools whose chat approval must come from a LATER user message than the one that triggered the call.
+# Without this the model could take the token from the refusal and redeem it in the same turn, i.e.
+# approve its own request to read the user's private data. The orchestrator stamps each user turn.
+SAME_TURN_APPROVAL_FORBIDDEN = frozenset({"send_private_result_to_claude"})
 
 # Never callable from inside a saved workflow, whatever its allowed_tools says.
 NEVER_SKILL_SAFE = CONFIRM_REQUIRED | OUTBOUND_TOOLS
@@ -419,7 +428,8 @@ def issue_confirmation(user_id: int, tool_name: str, arguments: dict) -> str:
     token = secrets.token_urlsafe(18)
     cache.set(
         f"agent-tool-confirm:{token}",
-        {"user_id": user_id, "tool": tool_name, "digest": _argument_digest(tool_name, arguments)},
+        {"user_id": user_id, "tool": tool_name, "digest": _argument_digest(tool_name, arguments),
+         "turn": active_chat_turn.get()},
         timeout=CONFIRM_TTL_SECONDS,
     )
     return token
@@ -440,6 +450,61 @@ def redeem_confirmation(token: str, user_id: int, tool_name: str, arguments: dic
         or record.get("tool") != tool_name
         or not secrets.compare_digest(record.get("digest", ""), _argument_digest(tool_name, arguments))
     ):
+        return False
+    if (
+        tool_name in SAME_TURN_APPROVAL_FORBIDDEN
+        and record.get("turn")
+        and active_chat_turn.get()
+        and (record.get("turn") == active_chat_turn.get() or not user_affirmed(active_user_message.get()))
+    ):
+        # Issued and redeemed inside one user turn (the model approving itself), or in a later turn whose
+        # message is not a clear yes. Burn nothing; the model must ask the user.
+        return False
+    cache.delete(key)
+    return True
+
+
+_AFFIRM = re.compile(
+    r"\b(yes|yeah|yep|yup|sure|ok|okay|approved?|confirm(?:ed)?|go ahead|go for it|do it|please do|"
+    r"send (?:it|them|those|the)|that'?s right)\b", re.I)
+_DENY = re.compile(
+    r"\b(no|nope|nah|don'?t|do not|never mind|nevermind|cancel|stop|abort|forget it|decline)\b", re.I)
+
+
+def user_affirmed(message: str | None) -> bool:
+    """A clear yes in the user's message. A no anywhere wins ("yes, no wait"): not acting is the safe error."""
+    text = message or ""
+    return bool(_AFFIRM.search(text)) and not _DENY.search(text)
+
+
+def _pending_key(user_id: int, tool_name: str, arguments: dict) -> str | None:
+    rid = (arguments or {}).get("result_id")
+    return f"agent-tool-pending:{user_id}:{tool_name}:{rid}" if rid else None
+
+
+def note_pending_approval(user_id: int, tool_name: str, arguments: dict, cap: int) -> None:
+    """
+    Remember that the user was asked to approve `tool_name` for this result, in this turn, up to `cap` rows.
+
+    Needed because the chat history a model receives on the next turn is text only: the confirmation
+    token from the refusal is not in it. The approval is therefore also recorded server-side, keyed by
+    user + tool + result id (not by the model's wording of `reason`), and is honoured only from a LATER
+    turn whose user message is a clear yes.
+    """
+    key = _pending_key(user_id, tool_name, arguments)
+    if key:
+        cache.set(key, {"turn": active_chat_turn.get(), "cap": int(cap)}, timeout=CONFIRM_TTL_SECONDS)
+
+
+def redeem_pending_approval(user_id: int, tool_name: str, arguments: dict, cap: int) -> bool:
+    key = _pending_key(user_id, tool_name, arguments)
+    record = cache.get(key) if key else None
+    if not record:
+        return False
+    turn = active_chat_turn.get()
+    if not turn or record.get("turn") == turn or int(cap) > int(record.get("cap", 0)):
+        return False
+    if not user_affirmed(active_user_message.get()):
         return False
     cache.delete(key)
     return True
@@ -466,6 +531,23 @@ active_skill: ContextVar["SkillScope | None"] = ContextVar("active_skill", defau
 active_skill_run: ContextVar["str | None"] = ContextVar("active_skill_run", default=None)
 
 
+# The AgentSession a dispatch belongs to, so a private result it creates is filed under that session
+# (chat: the orchestrator; voice: the call's session). None for a dispatch outside a conversation.
+active_session_id: ContextVar["int | None"] = ContextVar("active_session_id", default=None)
+
+# One id per chat user turn (set by AgentOrchestrator.run). Lets a confirmation token remember which
+# turn issued it; see SAME_TURN_APPROVAL_FORBIDDEN.
+active_chat_turn: ContextVar["str | None"] = ContextVar("active_chat_turn", default=None)
+
+# The words of the user message that started the current chat turn (set by AgentOrchestrator.run). A tool in
+# SAME_TURN_APPROVAL_FORBIDDEN is approved only when THIS message is a clear yes.
+active_user_message: ContextVar["str | None"] = ContextVar("active_user_message", default=None)
+
+# A mutable list the voice agent installs around a dispatch. A tool that produces text the SERVER must
+# speak (read_private_result_aloud) appends it here; the model only ever sees a placeholder.
+speech_sink: ContextVar["list | None"] = ContextVar("speech_sink", default=None)
+
+
 @dataclass(frozen=True)
 class SkillScope:
     name: str
@@ -474,7 +556,10 @@ class SkillScope:
 
 # Tools that stay callable inside a skill so it can still find records and report back.
 SKILL_ALWAYS_ALLOWED = frozenset({"list_skills", "load_skill", "search_records", "resolve_skill_keywords",
-                                  "get_skill_run_data"})
+                                  "get_skill_run_data",
+                                  # A skill may REQUEST that Claude read a private result; the approval is
+                                  # still the live user's (CONFIRM_REQUIRED + the same-turn rule), never the skill's.
+                                  "send_private_result_to_claude"})
 
 
 def check_skill_scope(tool_name: str, meta: dict) -> None:

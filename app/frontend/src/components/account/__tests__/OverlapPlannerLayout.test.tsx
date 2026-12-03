@@ -8,16 +8,16 @@ const people = [
 ];
 
 describe("OverlapPlanner layout", () => {
-  it("shows the overlapping times and Copy Times above the planner box", () => {
+  it("shows the overlapping times and Copy Timeslot above the planner box", () => {
     render(<OverlapPlanner people={people} viewerZone="America/Los_Angeles" />);
     const root = screen.getByTestId("overlap-planner");
     const times = within(root).getByTestId("planner-times");
     const box = within(root).getByTestId("planner-box");
-    expect(within(times).getByRole("button", { name: "Copy Times" })).toBeInTheDocument();
+    expect(within(times).getByRole("button", { name: "Copy Timeslot" })).toBeInTheDocument();
     expect(within(times).getByTestId("planner-summary")).toBeInTheDocument();
     // the times block precedes the planner box in the DOM, and the box doesn't contain it
     expect(times.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(box.contains(times)).toBe(false);
-    expect(within(box).queryByRole("button", { name: "Copy Times" })).toBeNull();
+    expect(within(box).queryByRole("button", { name: "Copy Timeslot" })).toBeNull();
   });
 });

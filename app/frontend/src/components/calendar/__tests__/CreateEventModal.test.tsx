@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { buildAccountDirectory, type AccountDirectory, type AccountOption } from "../../../lib/accountIds";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { http, HttpResponse } from "msw";
@@ -37,7 +38,7 @@ function Harness({ draft, onSaveSpy, zoomConnected = false }: {
   onSaveSpy: (payload: unknown) => Promise<void>;
   zoomConnected?: boolean;
 }) {
-  const allAccountsRef = useRef<{ id: number; name: string }[]>([{ id: 1, name: "Acme Corp" }]);
+  const allAccountsRef = useRef<AccountOption[]>([{ id: 1, name: "Acme Corp", source: "airtable" }]);
   return (
     <CreateEventModal
       draft={draft}
@@ -59,7 +60,7 @@ function StatefulHarness({ initial, onSaveSpy, onCancelSpy, zoomConnected = fals
   onCancelSpy?: () => void;
   zoomConnected?: boolean;
 }) {
-  const allAccountsRef = useRef<{ id: number; name: string }[]>([{ id: 1, name: "Acme Corp" }]);
+  const allAccountsRef = useRef<AccountOption[]>([{ id: 1, name: "Acme Corp", source: "airtable" }]);
   const [draft, setDraft] = useState(initial);
   return (
     <CreateEventModal
@@ -208,10 +209,10 @@ function HarnessWithAccounts({
   onSaveSpy,
 }: {
   draft: NewEventDraft;
-  accounts: { id: number; name: string }[];
+  accounts: AccountOption[];
   onSaveSpy: (payload: unknown) => Promise<void>;
 }) {
-  const allAccountsRef = useRef<{ id: number; name: string }[]>(accounts);
+  const allAccountsRef = useRef<AccountOption[]>(accounts);
   return (
     <CreateEventModal
       draft={draft}
@@ -231,7 +232,7 @@ describe("CreateEventModal — account picker keys", () => {
     render(
       <HarnessWithAccounts
         draft={blankDraft({ accountResults: [{ id: 1, name: "" }, { id: 2, name: "" }] })}
-        accounts={[{ id: 1, name: "" }, { id: 2, name: "" }]}
+        accounts={[{ id: 1, name: "", source: "airtable" }, { id: 2, name: "", source: "airtable" }]}
         onSaveSpy={vi.fn()}
       />
     );
@@ -247,7 +248,7 @@ describe("CreateEventModal — account picker keys", () => {
     render(
       <HarnessWithAccounts
         draft={blankDraft({ accountResults: [{ id: 1, name: "Acme Corp" }, { id: 2, name: "Acme Corp" }] })}
-        accounts={[{ id: 1, name: "Acme Corp" }, { id: 2, name: "Acme Corp" }]}
+        accounts={[{ id: 1, name: "Acme Corp", source: "airtable" }, { id: 2, name: "Acme Corp", source: "airtable" }]}
         onSaveSpy={vi.fn()}
       />
     );
@@ -270,10 +271,10 @@ function StatefulHarnessWithAccounts({
   accounts,
   onSaveSpy,
 }: {
-  accounts: { id: number; name: string }[];
+  accounts: AccountOption[];
   onSaveSpy: (payload: unknown) => Promise<void>;
 }) {
-  const allAccountsRef = useRef<{ id: number; name: string }[]>(accounts);
+  const allAccountsRef = useRef<AccountOption[]>(accounts);
   const [draft, setDraft] = useState(blankDraft());
   return (
     <CreateEventModal
@@ -290,7 +291,7 @@ function StatefulHarnessWithAccounts({
 
 describe("CreateEventModal — account picker result list is not truncated", () => {
   it("shows all accounts on focus when the user has more than 8 accounts", async () => {
-    const accounts = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Account ${i + 1}` }));
+    const accounts = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Account ${i + 1}`, source: "airtable" as const }));
     render(<StatefulHarnessWithAccounts accounts={accounts} onSaveSpy={vi.fn()} />);
 
     fireEvent.focus(screen.getByPlaceholderText("Search accounts…"));
@@ -300,7 +301,7 @@ describe("CreateEventModal — account picker result list is not truncated", () 
   });
 
   it("shows all matches when a query matches more than 8 accounts", async () => {
-    const accounts = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, name: `Acme ${i + 1}` }));
+    const accounts = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, name: `Acme ${i + 1}`, source: "airtable" as const }));
     render(<StatefulHarnessWithAccounts accounts={accounts} onSaveSpy={vi.fn()} />);
 
     fireEvent.change(screen.getByPlaceholderText("Search accounts…"), { target: { value: "Acme" } });
@@ -310,7 +311,7 @@ describe("CreateEventModal — account picker result list is not truncated", () 
   });
 
   it("keeps the results list scrollable rather than clipped", async () => {
-    const accounts = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Account ${i + 1}` }));
+    const accounts = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Account ${i + 1}`, source: "airtable" as const }));
     render(<StatefulHarnessWithAccounts accounts={accounts} onSaveSpy={vi.fn()} />);
 
     fireEvent.focus(screen.getByPlaceholderText("Search accounts…"));
@@ -333,7 +334,7 @@ describe("CreateEventModal — link artifacts to the event", () => {
   it("shows 'Link artifacts' and the account's existing artifacts once an account is selected", async () => {
     render(
       <StatefulHarness
-        initial={blankDraft({ title: "Kickoff", selectedAccount: { id: 1, name: "Acme Corp" } })}
+        initial={blankDraft({ title: "Kickoff", selectedAccount: { id: 1, name: "Acme Corp", source: "app" } })}
         onSaveSpy={vi.fn()}
       />
     );
@@ -348,7 +349,7 @@ describe("CreateEventModal — link artifacts to the event", () => {
     );
     render(
       <StatefulHarness
-        initial={blankDraft({ title: "Fresh account", selectedAccount: { id: 999, name: "Brand New Co" } })}
+        initial={blankDraft({ title: "Fresh account", selectedAccount: { id: 999, name: "Brand New Co", source: "app" } })}
         onSaveSpy={vi.fn()}
       />
     );
@@ -362,7 +363,7 @@ describe("CreateEventModal — link artifacts to the event", () => {
   it("creating a new artifact adds it to the checkbox list, checked, and to draft.linkedArtifactIds", async () => {
     render(
       <StatefulHarness
-        initial={blankDraft({ title: "Kickoff", selectedAccount: { id: 1, name: "Acme Corp" } })}
+        initial={blankDraft({ title: "Kickoff", selectedAccount: { id: 1, name: "Acme Corp", source: "app" } })}
         onSaveSpy={vi.fn()}
       />
     );
@@ -386,7 +387,7 @@ describe("CreateEventModal — link artifacts to the event", () => {
       <Harness
         draft={blankDraft({
           title: "Kickoff",
-          selectedAccount: { id: 1, name: "Acme Corp" },
+          selectedAccount: { id: 1, name: "Acme Corp", source: "app" },
           linkedArtifactIds: [mockArtifact.id, mockCodeArtifact.id],
         })}
         onSaveSpy={onSaveSpy}
@@ -398,5 +399,135 @@ describe("CreateEventModal — link artifacts to the event", () => {
         draft: expect.objectContaining({ linkedArtifactIds: [mockArtifact.id, mockCodeArtifact.id] }),
       })
     ));
+  });
+
+  it("lists two accounts that share a number but not an id space, with no duplicate-key warning", async () => {
+    // GoodInside is AirtableAccount 18; the per-user Admin workspace is Django Account 18.
+    const accounts: AccountOption[] = [
+      { id: 18, name: "GoodInside", source: "airtable" },
+      { id: 18, name: "Admin", source: "app" },
+    ];
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<StatefulHarnessWithAccounts accounts={accounts} onSaveSpy={vi.fn()} />);
+      fireEvent.focus(screen.getByPlaceholderText("Search accounts…"));
+      expect(await screen.findByRole("button", { name: "GoodInside" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Admin" })).toBeInTheDocument();
+      const duplicateKey = errors.mock.calls.filter((c) => /same key/i.test(String(c[0])));
+      expect(duplicateKey).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+});
+
+// ── Two account id spaces: contacts and artifacts belong to the DJANGO account ──────────────
+
+function DirectoryHarness({ initial, directory }: { initial: NewEventDraft; directory: AccountDirectory }) {
+  const allAccountsRef = useRef<AccountOption[]>([]);
+  const [draft, setDraft] = useState(initial);
+  return (
+    <CreateEventModal
+      draft={draft}
+      onChange={(updater: (d: NewEventDraft) => NewEventDraft) => setDraft(updater)}
+      onSave={vi.fn()}
+      onCancel={vi.fn()}
+      saving={false}
+      zoomConnected={false}
+      allAccountsRef={allAccountsRef}
+      accountDirectory={directory}
+    />
+  );
+}
+
+describe("CreateEventModal — contacts and artifacts use the Django account id", () => {
+  // Airtable pk 5 is "Acme Corp" in the Airtable space; the same company is Django account 77.
+  // Django account 5 is some OTHER company: sending 5 would read/write that one.
+  const directory = buildAccountDirectory([
+    { id: 77, company_name: "Acme Corp", airtable_id: "recACME" },
+    { id: 5, company_name: "Somebody Else", airtable_id: "recOTHER" },
+    { id: 18, company_name: "Admin", airtable_id: "" },
+  ]);
+
+  function track() {
+    const seen = { contacts: [] as string[], artifacts: [] as string[], artifactPosts: [] as string[] };
+    server.use(
+      http.get("/api/v1/accounts/contacts/", ({ request }) => {
+        seen.contacts.push(new URL(request.url).searchParams.get("account") ?? "");
+        return HttpResponse.json({ results: [], count: 0 });
+      }),
+      http.get("/api/v1/accounts/accounts/:id/artifacts/", ({ params }) => {
+        seen.artifacts.push(String(params.id));
+        return HttpResponse.json([]);
+      }),
+      http.post("/api/v1/accounts/accounts/:id/artifacts/", ({ params }) => {
+        seen.artifactPosts.push(String(params.id));
+        return HttpResponse.json({ ...mockArtifact, id: 900, name: "Runbook" });
+      }),
+    );
+    return seen;
+  }
+
+  it("an Airtable-sourced entry loads contacts and artifacts from the Django id found by record id", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 5, name: "Acme Corp", source: "airtable", airtableRecordId: "recACME" },
+    })} />);
+    await waitFor(() => expect(seen.contacts).toEqual(["77"]));
+    await waitFor(() => expect(seen.artifacts).toEqual(["77"]));
+  });
+
+  it("falls back to a unique name when the record id is unknown", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 5, name: "acme corp", source: "airtable" },
+    })} />);
+    await waitFor(() => expect(seen.contacts).toEqual(["77"]));
+  });
+
+  it("an app-only entry (the Admin workspace) uses its own Django id", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 18, name: "Admin", source: "app" },
+    })} />);
+    await waitFor(() => expect(seen.contacts).toEqual(["18"]));
+  });
+
+  it("an unresolvable entry sends NO contact/artifact request and says so", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 5, name: "Not In The Directory", source: "airtable", airtableRecordId: "recNOPE" },
+    })} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/nothing was saved/i);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(seen.contacts).toEqual([]);
+    expect(seen.artifacts).toEqual([]);
+  });
+
+  it("creating an artifact posts to the Django account, never the Airtable pk", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 5, name: "Acme Corp", source: "airtable", airtableRecordId: "recACME" },
+    })} />);
+    fireEvent.click(await screen.findByText("Link artifacts"));
+    fireEvent.click(await screen.findByText("+ New artifact"));
+    fireEvent.change(screen.getByPlaceholderText("Artifact name"), { target: { value: "Runbook" } });
+    fireEvent.change(screen.getByPlaceholderText("https://…"), { target: { value: "https://example.com/r" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(seen.artifactPosts).toEqual(["77"]));
+  });
+
+  it("creating an artifact for an unresolvable account is refused with a visible message and no request", async () => {
+    const seen = track();
+    render(<DirectoryHarness directory={directory} initial={blankDraft({
+      selectedAccount: { id: 5, name: "Mystery", source: "airtable" },
+    })} />);
+    fireEvent.click(await screen.findByText("Link artifacts"));
+    fireEvent.click(await screen.findByText("+ New artifact"));
+    fireEvent.change(screen.getByPlaceholderText("Artifact name"), { target: { value: "Runbook" } });
+    fireEvent.change(screen.getByPlaceholderText("https://…"), { target: { value: "https://example.com/r" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    expect(seen.artifactPosts).toEqual([]);
   });
 });

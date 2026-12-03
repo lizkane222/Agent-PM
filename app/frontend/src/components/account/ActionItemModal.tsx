@@ -18,6 +18,7 @@ import ActionItemCalendarNotes from "./ActionItemCalendarNotes";
 import { ArtifactIconImg, CATALOG_BY_KEY, getAutoIconKey } from "./ArtifactIcon";
 import ArtifactPicker from "../action-items/ArtifactPicker";
 import RichTextMentionEditor from "../shared/RichTextMentionEditor";
+import SensitiveEditable from "../shared/SensitiveEditable";
 
 /** A visible field label. `htmlFor` ties it to a control; `id` lets a group be named by it. */
 function FieldLabel({ htmlFor, id, children }: { htmlFor?: string; id?: string; children: React.ReactNode }) {
@@ -244,6 +245,8 @@ export function ActionItemModal({
   // Portalled to <body>: a `transform` on any ancestor (e.g. CalendarPage's sliding
   // items sidebar) makes `position: fixed` resolve against that ancestor, which
   // squeezed the modal into the sidebar's width instead of centring it on the page.
+  // The panel has one fixed size from the first frame (it used to size to its content, so it opened
+  // small and grew as attachments, steps, activity and the editor loaded); the body scrolls.
   return createPortal(
     <div
       className="fixed inset-0 z-[9000] flex items-center justify-center bg-black/40"
@@ -252,7 +255,7 @@ export function ActionItemModal({
       <div
         data-testid="action-item-modal-panel"
         className="relative rounded-2xl shadow-2xl flex flex-col overflow-hidden"
-        style={{ background: "var(--surface-card)", width: "760px", maxWidth: "calc(100vw - 32px)", maxHeight: "calc(100vh - 48px)", borderLeft: `4px solid ${accent}` }}
+        style={{ background: "var(--surface-card)", width: "760px", maxWidth: "calc(100vw - 32px)", maxHeight: "820px", height: "calc(100vh - 48px)", borderLeft: `4px solid ${accent}` }}
         onClick={(e) => e.stopPropagation()}
         // The modal isn't a portal, so a drag/drop over it would otherwise bubble to the
         // kanban board's own drop zones underneath (handleKanbanDrop, handleNoteDropOnActions
@@ -309,16 +312,18 @@ export function ActionItemModal({
           {/* Row 1 — Task */}
           <div data-row="task">
             <FieldLabel htmlFor={ids.task}>Task</FieldLabel>
-            <textarea
-              id={ids.task}
-              autoFocus
-              value={form.task ?? ""}
-              onChange={(e) => set({ task: e.target.value })}
-              placeholder="Task name…"
-              rows={2}
-              className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm font-semibold text-[var(--twilio-navy)] placeholder:text-[var(--twilio-gray-60)] focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-100 resize-none leading-snug"
-              style={{ overflow: "hidden", fieldSizing: "content" } as React.CSSProperties}
-            />
+            <SensitiveEditable resourceType="action_item" resourceId={isLocal ? null : item.id} field="task" value={form.task ?? ""}>
+              <textarea
+                id={ids.task}
+                autoFocus
+                value={form.task ?? ""}
+                onChange={(e) => set({ task: e.target.value })}
+                placeholder="Task name…"
+                rows={2}
+                className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm font-semibold text-[var(--twilio-navy)] placeholder:text-[var(--twilio-gray-60)] focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-100 resize-none leading-snug"
+                style={{ overflow: "hidden", fieldSizing: "content" } as React.CSSProperties}
+              />
+            </SensitiveEditable>
           </div>
 
           {/* Rows 2-4 — one 3 x 3 grid:
@@ -426,12 +431,14 @@ export function ActionItemModal({
           <div data-row="details">
             <FieldLabel id={ids.detailsLabel}>Details</FieldLabel>
             <div role="group" aria-labelledby={ids.detailsLabel}>
-              <RichTextMentionEditor
-                value={form.task_details ?? ""}
-                onChange={(html) => set({ task_details: html })}
-                placeholder="Additional context or notes…"
-                minHeightClassName="min-h-[72px]"
-              />
+              <SensitiveEditable resourceType="action_item" resourceId={isLocal ? null : item.id} field="task_details" value={form.task_details ?? ""} html>
+                <RichTextMentionEditor
+                  value={form.task_details ?? ""}
+                  onChange={(html) => set({ task_details: html })}
+                  placeholder="Additional context or notes…"
+                  minHeightClassName="min-h-[72px]"
+                />
+              </SensitiveEditable>
             </div>
           </div>
 
@@ -550,7 +557,7 @@ export function ActionItemModal({
                     return (
                       <div key={a.id} className="flex items-center gap-2 text-xs bg-gray-50 rounded-lg px-3 py-1.5">
                         {iconEntry ? (
-                          <span className="shrink-0 flex items-center"><ArtifactIconImg entry={iconEntry} size={14} /></span>
+                          <span className="shrink-0 flex items-center"><ArtifactIconImg entry={iconEntry} size={14} url={href} /></span>
                         ) : (
                           <span className="shrink-0">📎</span>
                         )}

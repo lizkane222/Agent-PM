@@ -27,6 +27,7 @@ _current_approved: ContextVar[bool] = ContextVar("_current_approved", default=Fa
 logger = logging.getLogger(__name__)
 
 
+from .private_results import DATA_CLASSES  # noqa: E402
 from .tool_policy import error_result  # noqa: E402 — the standard tool error shape
 
 
@@ -114,6 +115,28 @@ def _resolve_airtable_account(account_name: str | None):
     }
 
 
+def _resolve_visible_account_name(user: Any, name: str):
+    """
+    ``(account name, [])`` when `name` fuzzy-matches an account the caller can already see, else
+    ``(None, candidates)``. Looked up through the accounts list endpoint, so a spoken name can never
+    reach an account the caller is not on. "Admin" is every user's own workspace (the endpoint accepts it
+    for anyone), so it needs no list entry.
+    """
+    from . import rest_bridge
+    from .fuzzy import resolve_name
+
+    wanted = (name or "").strip()
+    if wanted.casefold() == "admin":
+        return "Admin", []
+    code, data = rest_bridge.call(user, "GET", "accounts/accounts/", params={"page_size": 1000})
+    rows = rest_bridge.results(rest_bridge.check(code, data, action="look up accounts"))
+    names = [a["company_name"] for a in rows if a.get("company_name")]
+    res = resolve_name(wanted, names)
+    if res.match:
+        return res.match, []
+    return None, list(res.candidates)
+
+
 def _resolve_team_member(name: str):
     """``(TeamMember, None)`` for a clear fuzzy match on a teammate's name, else ``(None, error)``."""
     from team.models import TeamMember
@@ -177,6 +200,8 @@ class MCPServer:
         *,
         group: str = "other",
         skill_safe: bool = False,
+        data_class: str | None = None,
+        private_fields: tuple | list = (),
     ):
         """
         Decorator that registers an async function as an MCP tool.
@@ -187,6 +212,12 @@ class MCPServer:
         rather than hand-maintained. A new tool cannot silently go missing from one
         of them, which is exactly how get_meeting_notes_from_email came to be
         absent from the prompt while present in the schemas Claude received.
+
+        `data_class` declares what the tool's RESULT may contain, and `dispatch` enforces it
+        (agents/private_results.py): "public" (nothing customer or people specific), "private" (the whole
+        result is customer/people data: it becomes a stored private result and the model gets a handle),
+        "mixed" (strip `private_fields`, keep the rest), "dynamic" (the tool returns PrivateResult objects
+        itself). `agents/tests/test_data_classification.py` fails the build for a tool that declares none.
         """
 
         def decorator(fn: Callable):
@@ -200,7 +231,12 @@ class MCPServer:
                 )
             self._registry[tool_name] = fn
             self._schemas[tool_name] = schema or {}
-            self._meta[tool_name] = {"group": group, "skill_safe": skill_safe}
+            if data_class is not None and data_class not in DATA_CLASSES:
+                raise ValueError(f"Tool '{tool_name}' declares unknown data_class {data_class!r}.")
+            if data_class == "mixed" and not private_fields:
+                raise ValueError(f"Tool '{tool_name}' is data_class='mixed' but names no private_fields.")
+            self._meta[tool_name] = {"group": group, "skill_safe": skill_safe, "data_class": data_class,
+                                     "private_fields": tuple(private_fields)}
             logger.debug("Registered MCP tool: %s", tool_name)
             return fn
 
@@ -259,13 +295,35 @@ class MCPServer:
 
         from . import tool_policy as policy
 
+        from asgiref.sync import sync_to_async
+
+        from . import private_results
+
         started = _time.monotonic()
         result = await self._dispatch(tool_name, arguments, user, confirmed=confirmed)
         run_id = policy.active_skill_run.get()
+        if user is not None and getattr(user, "is_authenticated", False):
+            # Customer and people data never leaves here as a model-visible value: see
+            # agents/private_results.py. Every surface (chat, voice, saved skills) goes through this
+            # line, so a tool author cannot forget it.
+            try:
+                result = await sync_to_async(private_results.finalize_sync, thread_sensitive=True)(
+                    tool_name, self._meta.get(tool_name, {}), result, user,
+                    session_id=policy.active_session_id.get(), run_id=run_id,
+                )
+            except Exception:  # noqa: BLE001 - fail CLOSED: never hand back an unfiltered result
+                import uuid as _uuid
+
+                ref = _uuid.uuid4().hex[:8]
+                logger.exception("Could not make '%s' safe for the model (ref %s)", tool_name, ref)
+                result = policy.error_result(
+                    "internal_error", "The result could not be prepared safely, so it was withheld.",
+                    extra={"ref": ref})
         if run_id:
             from skills.skill_console import record_tool_event
 
-            await record_tool_event(run_id, tool_name, arguments, result, int((_time.monotonic() - started) * 1000))
+            await record_tool_event(run_id, tool_name, arguments, private_results.redact_for_log(result),
+                                    int((_time.monotonic() - started) * 1000))
         return result
 
     async def _dispatch(
@@ -288,6 +346,7 @@ class MCPServer:
         yes to the exact arguments. Chat clears a confirmation-required tool by passing
         the single-use `confirmation_token` the first refusal handed back.
         """
+        from . import private_results
         from . import tool_policy as policy
 
         if tool_name not in self._registry:
@@ -318,8 +377,27 @@ class MCPServer:
                     # a spoken yes on voice. Tools that email third parties read this and fail
                     # closed without it.
                     approved_by_user = True
+                elif tool_name in policy.SAME_TURN_APPROVAL_FORBIDDEN and policy.redeem_pending_approval(
+                    user.pk, tool_name, arguments, private_results.effective_send_cap(arguments)
+                ):
+                    # The chat history a model gets next turn is text only, so it no longer holds the
+                    # token. The approval was also recorded server-side when it was asked for; it counts
+                    # only from a later turn whose user message is a clear yes.
+                    approved_by_user = True
                 else:
                     token = policy.issue_confirmation(user.pk, tool_name, arguments)
+                    summary_extra: dict = {}
+                    if tool_name in policy.SAME_TURN_APPROVAL_FORBIDDEN:
+                        from asgiref.sync import sync_to_async
+
+                        summary_extra = await sync_to_async(
+                            private_results.confirmation_payload, thread_sensitive=True)(user, arguments)
+                        policy.note_pending_approval(
+                            user.pk, tool_name, arguments, private_results.effective_send_cap(arguments))
+                        summary_extra["instruction"] = (
+                            "Do not call this tool again in this turn. Tell the user exactly what would be sent "
+                            "(the summary) and wait for their reply in a NEW message. Only if that reply is a yes, "
+                            "call it again with the same result_id (and the confirmation_token if you still have it).")
                     return policy.error_result(
                         "confirmation_required",
                         f"{tool_name} needs the user's explicit approval. Describe exactly what "
@@ -327,7 +405,7 @@ class MCPServer:
                         f"{tool_name} again with the same arguments plus this confirmation_token. "
                         f"If they decline, do nothing.",
                         extra={"confirmation_token": token, "pending_arguments": arguments,
-                               "expires_in": policy.CONFIRM_TTL_SECONDS},
+                               "expires_in": policy.CONFIRM_TTL_SECONDS, **summary_extra},
                     )
             policy.check_rate_limit(user.pk, policy.category_for(tool_name, self.group_of(tool_name)))
         except policy.ToolPolicyError as refusal:
@@ -394,7 +472,7 @@ mcp_server = MCPServer()
 
 # ── Google Calendar ───────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "calendar_id": {"type": "string", "default": "primary"},
@@ -450,7 +528,7 @@ async def get_calendar_events(
     return await loop.run_in_executor(None, _query)
 
 
-@mcp_server.tool(group="create", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="create", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "title": {"type": "string", "description": "Event title"},
@@ -543,7 +621,7 @@ async def create_calendar_event(
 
 # ── Gmail ─────────────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="private", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "query": {"type": "string"},
@@ -557,7 +635,7 @@ async def get_emails(
     label_ids: list[str] | None = None,
 ) -> list[dict]:
     """Search the user's Gmail inbox and return matching messages."""
-    logger.info("get_emails: query=%s", query)
+    logger.info("get_emails: query_chars=%d", len(query or ""))
     return []
 
 
@@ -568,12 +646,12 @@ async def get_emails(
 
 # ── Airtable ──────────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "table_name": {"type": "string", "description": "One of: action_items, accounts, meetings"},
-        "filter_formula": {"type": "string", "description": "Optional text filter applied to the name/task field"},
-        "max_records": {"type": "integer", "default": 100},
+        "filter_formula": {"type": "string", "maxLength": 200, "description": "Optional text filter applied to the name/task field"},
+        "max_records": {"type": "integer", "default": 100, "minimum": 1, "maximum": 200},
     },
     "required": ["table_name"],
 }})
@@ -586,15 +664,18 @@ async def get_airtable_records(
     """Fetch records from the local Airtable-synced tables (action_items, accounts, or meetings)."""
     from airtable_sync.models import AirtableActionItem, AirtableAccount, AirtableMeeting
     user = _current_user.get()
-    loop = asyncio.get_running_loop()
-    logger.info("get_airtable_records: table=%s filter=%s", table_name, filter_formula)
+    from asgiref.sync import sync_to_async
+    logger.info("get_airtable_records: table=%s", table_name)
 
     def _query():
         tbl = table_name.lower().replace(" ", "_").replace("-", "_")
-        staff = _is_staff(user)
-        allowed_ids = _allowed_airtable_ids_for(user) if not staff else None
-        collab_id = _user_collab_id(user) if not staff else ""
+        # No staff bypass: the agent sees what the caller's own membership allows, exactly as the
+        # app's list endpoints do (staff must not read another user's private Admin items).
+        staff = False
+        allowed_ids = _allowed_airtable_ids_for(user)
+        collab_id = _user_collab_id(user)
         if tbl in ("action_items", "action-items", "actionitems"):
+            from airtable_sync.views import _exclude_private_admin_items
             qs = AirtableActionItem.objects.select_related("account")
             if filter_formula:
                 qs = qs.filter(task__icontains=filter_formula)
@@ -606,6 +687,7 @@ async def get_airtable_records(
                     Q(account__airtable_id__in=allowed_ids)
                     | (Q(assignee_airtable_id=collab_id) if collab_id else Q(pk__in=[]))
                 )
+            qs = _exclude_private_admin_items(qs, user)
             return [
                 {
                     "id": i.id,
@@ -618,7 +700,7 @@ async def get_airtable_records(
                     "assignee_name": i.assignee_name or "",
                     "url": _airtable_url(i.airtable_id, "AIRTABLE_TABLE_ACTION_ITEMS"),
                 }
-                for i in qs[:max_records]
+                for i in qs[:max(1, min(int(max_records), 200))]
             ]
         elif tbl in ("accounts",):
             qs = AirtableAccount.objects.all()
@@ -633,7 +715,7 @@ async def get_airtable_records(
                     "name": a.name,
                     "url": _airtable_url(a.airtable_id, "AIRTABLE_TABLE_ACCOUNTS"),
                 }
-                for a in qs[:max_records]
+                for a in qs[:max(1, min(int(max_records), 200))]
             ]
         elif tbl in ("meetings",):
             qs = AirtableMeeting.objects.select_related("account")
@@ -650,14 +732,14 @@ async def get_airtable_records(
                     "account_name": m.account.name if m.account else None,
                     "url": _airtable_url(m.airtable_id, "AIRTABLE_TABLE_MEETINGS"),
                 }
-                for m in qs[:max_records]
+                for m in qs[:max(1, min(int(max_records), 200))]
             ]
         return {"error": f"Unknown table '{table_name}'. Use: action_items, accounts, meetings"}
 
-    return await loop.run_in_executor(None, _query)
+    return await sync_to_async(_query, thread_sensitive=True)()
 
 
-@mcp_server.tool(group="create", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="create", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "task": {"type": "string", "description": "Action item title / description"},
@@ -680,90 +762,67 @@ async def create_action_item(
     assignee_name: str | None = None,
 ) -> dict:
     """Create a new action item (and sync it to Airtable). Returns the created item's id and airtable_id."""
-    import uuid as _uuid
-    from airtable_sync.models import AirtableAccount, AirtableActionItem
-    from airtable_sync.write_back import last_airtable_error, push_action_item_create
+    from asgiref.sync import sync_to_async
+    from . import rest_bridge
     user = _current_user.get()
-    loop = asyncio.get_running_loop()
 
     def _create():
-        # An account that cannot be found must not cost the caller their action item:
-        # fall back to "No Account" (no link) and say so in the result. The closest
-        # names ride along so the agent can offer to re-file it.
-        account, account_error = _resolve_airtable_account(account_name)
+        # Written by the app's own endpoint (POST /airtable/action-items/), never the ORM, so the
+        # agent gets exactly what the UI gets: the account-membership rule, the shared "Admin"
+        # workspace rule, the assignee rule (`can_assign`), the Airtable write-through (a failed
+        # write leaves nothing behind) and the scheduler mirror.
+        body: dict = {
+            "task": task,
+            "task_details": task_details or "",
+            "status": status,
+            "priority": priority,
+        }
+        if due_date:
+            body["due_date"] = due_date
+
+        # An account that cannot be found must not cost the caller their action item, and must
+        # not be dropped silently either: the item is saved under No Account, the result says so,
+        # and the closest names ride along so the agent can offer to re-file it. Only accounts the
+        # caller can already see are candidates.
         account_fallback = None
-        if account_error:
-            account_fallback = {
-                "requested": account_name,
-                "candidates": account_error.get("candidates", []),
-            }
+        if (account_name or "").strip():
+            resolved, candidates = _resolve_visible_account_name(user, account_name)
+            if resolved:
+                # Name only, never an id: the endpoint resolves it against the Airtable mirror (and
+                # the app's own accounts), so the two id spaces cannot be crossed.
+                body["account_name"] = resolved
+            else:
+                account_fallback = {"requested": account_name, "candidates": candidates}
 
-        # Ownership check — mirror update_action_item (Pass 2 Fix #1) so the chat
-        # surface can't plant items on accounts the caller doesn't belong to.
-        # A null account is allowed (item lands in the caller's Admin bucket).
-        if account is not None and not _is_staff(user):
-            if not user:
-                return {"status": "error", "message": "Not authorized for this account"}
-            from accounts.models import Account as _DjangoAccount
-            allowed = _DjangoAccount.objects.filter(
-                airtable_id=account.airtable_id,
-                team_members__user=user,
-            ).exists() or _DjangoAccount.objects.filter(
-                airtable_id=account.airtable_id,
-                admin_owner=user,
-            ).exists()
-            if not allowed:
-                return {"status": "error", "message": "Not authorized for this account"}
+        if (assignee_name or "").strip():
+            member, member_error = _resolve_team_member(assignee_name)
+            if member_error:
+                return member_error
+            # The in-app assignee pickers write String(TeamMember.id); the endpoint applies the
+            # assignment rule to it (Basic: self or a teammate on the account; PM/Admin: anyone).
+            body["assignee_airtable_id"] = str(member.pk)
+            body["assignee_name"] = member.full_name
+        elif user:
+            # Default: the caller owns it, as before.
+            profile = getattr(user, "profile", None)
+            if profile is not None:
+                if profile.display_name:
+                    body["assignee_name"] = profile.display_name
+                if profile.airtable_collaborator_id:
+                    body["assignee_airtable_id"] = profile.airtable_collaborator_id
 
-        resolved_assignee_name = assignee_name or ""
-        resolved_assignee_id = ""
-        if not resolved_assignee_name and user:
-            try:
-                from team.models import UserProfile
-                profile = UserProfile.objects.filter(user=user).first()
-                if profile:
-                    resolved_assignee_name = profile.display_name or ""
-                    resolved_assignee_id = profile.airtable_collaborator_id or ""
-            except Exception:
-                pass
-
-        item = AirtableActionItem(
-            airtable_id=f"pending-{_uuid.uuid4().hex}",
-            task=task,
-            task_details=task_details or "",
-            status=status,
-            priority=priority,
-            due_date=due_date or None,
-            account=account,
-            assignee_name=resolved_assignee_name,
-            assignee_airtable_id=resolved_assignee_id,
-        )
-        item.save()
-
-        airtable_id = push_action_item_create(item)
-        if airtable_id:
-            item.airtable_id = airtable_id
-            item.save(update_fields=["airtable_id"])
-            from airtable_sync.sync import mirror_action_item_to_scheduler
-            mirror_action_item_to_scheduler(item)
-        else:
-            item.delete()
-            reason = last_airtable_error()
-            return {
-                "status": "error",
-                "error": "Airtable write failed — item not created."
-                + (f" Airtable said: {reason}" if reason else ""),
-            }
+        code, data = rest_bridge.call(user, "POST", "airtable/action-items/", data=body)
+        data = rest_bridge.check(code, data, action="create the action item")
 
         result = {
             "status": "created",
-            "id": item.id,
-            "airtable_id": item.airtable_id,
-            "task": item.task,
-            "due_date": str(item.due_date) if item.due_date else None,
-            "account_name": item.account.name if item.account else None,
-            "priority": item.priority,
-            "url": _airtable_url(item.airtable_id, "AIRTABLE_TABLE_ACTION_ITEMS"),
+            "id": data.get("id"),
+            "airtable_id": data.get("airtable_id"),
+            "task": data.get("task"),
+            "due_date": data.get("due_date"),
+            "account_name": data.get("account_name") or None,
+            "priority": data.get("priority"),
+            "url": _airtable_url(data.get("airtable_id") or "", "AIRTABLE_TABLE_ACTION_ITEMS"),
         }
         if account_fallback:
             result["account_fallback"] = (
@@ -773,18 +832,14 @@ async def create_action_item(
             result["account_candidates"] = account_fallback["candidates"]
         return result
 
-    try:
-        result = await loop.run_in_executor(None, _create)
-        logger.info("Action item created: %s by user %s", result.get("airtable_id"), user)
-        return result
-    except Exception as exc:
-        logger.exception("create_action_item failed: %s", exc)
-        return {"status": "error", "error": str(exc)}
+    result = await sync_to_async(_create, thread_sensitive=True)()
+    logger.info("Action item created: %s by user %s", result.get("airtable_id"), user)
+    return result
 
 
 # ── Record search (fuzzy lookup across all types) ────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "record_type": {
@@ -901,7 +956,7 @@ async def search_records(
 
 # ── Update action item ────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="update", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="update", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "airtable_id": {"type": "string", "description": "The airtable_id of the action item to update"},
@@ -987,7 +1042,7 @@ async def update_action_item(
 
 # ── Delete action item ────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="delete", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="delete", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "airtable_id": {"type": "string", "description": "The airtable_id of the action item to delete"},
@@ -1015,7 +1070,7 @@ async def delete_action_item(airtable_id: str) -> dict:
 
 # ── Update calendar event ─────────────────────────────────────────────────────
 
-@mcp_server.tool(group="update", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="update", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "event_id": {"type": "integer", "description": "The id of the calendar event to update"},
@@ -1084,7 +1139,7 @@ async def update_calendar_event(
 
 # ── Delete calendar event ─────────────────────────────────────────────────────
 
-@mcp_server.tool(group="delete", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="delete", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "event_id": {"type": "integer", "description": "The id of the calendar event to delete"},
@@ -1115,7 +1170,7 @@ async def delete_calendar_event(event_id: int) -> dict:
 # UI can do — and to "delete" meetings, which the next Airtable pull silently recreated.
 # Both are gone.
 
-@mcp_server.tool(group="update", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="update", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "airtable_id": {"type": "string", "description": "The airtable_id of the meeting (from search_records)"},
@@ -1155,7 +1210,7 @@ async def update_meeting(airtable_id: str, notes: str, source: str = "gong") -> 
 
 # ── Update account ────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="update", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="update", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "account_name": {"type": "string", "description": "Current name of the account to update"},
@@ -1214,7 +1269,7 @@ async def update_account(
 
 # ── Add account note ──────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="create", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="create", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "account_name": {"type": "string", "description": "Name of the account to add the note to"},
@@ -1253,7 +1308,7 @@ async def add_account_note(account_name: str, content: str) -> dict:
 
 # ── Meeting notes from email ──────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=True, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="public", skill_safe=True, schema={"input_schema": {
     "type": "object",
     "properties": {
         "days": {
@@ -1269,27 +1324,23 @@ async def add_account_note(account_name: str, content: str) -> dict:
 }})
 async def get_meeting_notes_from_email(days: int = 30, account_name: str = "") -> dict:
     """Scan the user's Gmail for Gong or Zoom recap emails and attach any missing AI meeting summary to the matching meeting. Call this when the user asks to fetch, pull, refresh, or back-fill meeting notes or call recaps, or says a meeting is missing its summary. Matches emails to meetings by name and date, prefers Gong over Zoom, stores both, and never overwrites an existing summary."""
-    from integrations.meeting_notes import GmailNotConnected, sync_meeting_notes_from_email
+    from asgiref.sync import sync_to_async
+    from . import rest_bridge
 
     user = _current_user.get()
     if not user:
         return {"status": "error", "message": "Not authorized for this record"}
 
-    loop = asyncio.get_running_loop()
-
     def _run():
-        return sync_meeting_notes_from_email(user, days=days, account_name=account_name or "")
+        # The app's own endpoint (the Account page's "GET Meeting Notes" button): it runs the
+        # scan, stores the summaries and records the notification. Never the ORM.
+        body = {"days": days}
+        if (account_name or "").strip():
+            body["account_name"] = account_name.strip()
+        code, data = rest_bridge.call(user, "POST", "integrations/gmail/meeting-notes/", data=body)
+        return rest_bridge.check(code, data, action="scan your email for meeting notes")
 
-    try:
-        report = await loop.run_in_executor(None, _run)
-    except GmailNotConnected:
-        return {
-            "status": "error",
-            "message": "Gmail is not connected. Connect Gmail from the Settings page first.",
-        }
-    except Exception as exc:
-        logger.exception("get_meeting_notes_from_email failed: %s", exc)
-        return {"status": "error", "error": str(exc)}
+    report = await sync_to_async(_run, thread_sensitive=True)()
 
     # Keep the tool result compact — Claude only needs what changed, and the raw
     # `skipped` list on a busy account can run to hundreds of entries.
@@ -1314,7 +1365,7 @@ async def get_meeting_notes_from_email(days: int = 30, account_name: str = "") -
 
 # ── Slack ─────────────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="private", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "channel": {"type": "string"},
@@ -1375,7 +1426,8 @@ def _allowed_phone_numbers(user: Any) -> dict[str, str]:
     allowed: dict[str, str] = {}
     for profile in profiles:
         number = re.sub(r"[\s().-]", "", profile.phone_number or "")
-        if _E164_RE.match(number):
+        from core.phone_safety import is_sendable
+        if _E164_RE.match(number) and is_sendable(number):
             label = "you" if profile.user_id == user.pk else (
                 profile.display_name or profile.user.get_full_name() or profile.user.username
             )
@@ -1406,7 +1458,7 @@ def _check_outbound_recipient(user: Any, to: str) -> tuple[str, str]:
 
 # ── Twilio SMS ────────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="communicate", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="communicate", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "to": {"type": "string", "description": "Recipient phone number in E.164 format. Must be a number on file for you or a teammate."},
@@ -1441,7 +1493,7 @@ async def send_sms(to: str, body: str) -> dict:
 
 # ── Token usage ──────────────────────────────────────────────────────────────
 
-@mcp_server.tool(group="read", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="read", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "period": {
@@ -1529,7 +1581,7 @@ async def get_token_usage(period: str = "all_time") -> dict:
 
 # ── Twilio Voice (initiate outbound call) ─────────────────────────────────────
 
-@mcp_server.tool(group="communicate", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="communicate", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "to": {"type": "string", "description": "Phone number to call in E.164 format. Must be a number on file for you or a teammate."},
@@ -1630,7 +1682,7 @@ def _load_skill_sync(user: Any, name: str) -> dict:
     }
 
 
-@mcp_server.tool(group="skills", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="skills", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "query": {"type": "string", "description": "Optional keyword filter on name or description."},
@@ -1641,11 +1693,11 @@ async def list_skills(query: str = "") -> list[dict]:
     from asgiref.sync import sync_to_async
 
     user = _current_user.get()
-    logger.info("list_skills: query=%r user=%s", query, user)
+    logger.info("list_skills: user=%s", user)
     return await sync_to_async(_list_skills_sync, thread_sensitive=True)(user, query)
 
 
-@mcp_server.tool(group="skills", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="skills", data_class="dynamic", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "text": {"type": "string", "description": (
@@ -1666,14 +1718,22 @@ async def resolve_skill_keywords(text: str) -> dict:
         found = keywords.find_keywords(text)[:10]
         if not found:
             return {"status": "ok", "results": [], "note": "No @#-- keywords found."}
-        return {"status": "ok", "results": [keywords.expand_keyword(user, k) for k in found]}
+        out = []
+        for k in found:
+            if k["kind"] in keywords.PRIVATE_KINDS:
+                full = keywords.expand_keyword(user, k, full=True)
+                # Notes, summaries and artifact text are customer data: stored, not returned to the model.
+                out.append(keywords.to_private(full) if full.get("ok") else full)
+            else:
+                out.append(keywords.expand_keyword(user, k))
+        return {"status": "ok", "results": out}
 
     from asgiref.sync import sync_to_async
 
     return await sync_to_async(body, thread_sensitive=True)()
 
 
-@mcp_server.tool(group="skills", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="skills", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "run_id": {"type": "string", "maxLength": 64, "description": "The run id given in the prompt's DATA note."},
@@ -1707,7 +1767,7 @@ async def get_skill_run_data(run_id: str, part: int = 1) -> dict:
         return refusal.as_result()
 
 
-@mcp_server.tool(group="skills", skill_safe=False, schema={"input_schema": {
+@mcp_server.tool(group="skills", data_class="public", skill_safe=False, schema={"input_schema": {
     "type": "object",
     "properties": {
         "name": {"type": "string", "description": "Exact skill name, kebab-case."},

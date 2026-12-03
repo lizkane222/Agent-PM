@@ -251,14 +251,28 @@ export function rowLabel(row: ZoneRow): string {
   return names.join(", ");
 }
 
-export function buildCopyText(rows: ZoneRow[], w: Interval): string {
-  const lines = rows.map((r) => {
+/**
+ * The text copied for the email: one "Available Meeting Times : Wed 12/2" heading (the date in the
+ * reference person's zone, "You" when present), then each person's time range for each slot with the
+ * zone as letters (PST, EST) and no weekday. A person whose local day differs from the heading's
+ * gets "(+1 day)" / "(-1 day)" so dropping the weekday never changes the meaning.
+ * Several slots share the one heading and are separated by a blank line.
+ */
+export function buildCopyText(rows: ZoneRow[], slots: Interval | Interval[]): string {
+  const list = Array.isArray(slots) ? slots : [slots];
+  if (list.length === 0 || rows.length === 0) return "";
+  const ref = rows.find((r) => r.isYou) ?? rows[0];
+  const heading = `Available Meeting Times : ${dateLabel(localParts(ref.zone, list[0].startMs))}`;
+  const blocks = list.map((w) => rows.map((r) => {
     const abbr = zoneAbbreviation(r.zone, w.startMs);
-    return `${rowLabel(r)} (${r.zone}): ${formatWindowInZone(w.startMs, w.endMs, r.zone)} ${abbr}`;
-  });
-  return ["Proposed meeting time:", ...lines].join("\n");
+    const dayShift = dayNumber(localParts(r.zone, w.startMs)) - dayNumber(localParts(ref.zone, w.startMs));
+    const note = dayShift === 0 ? "" : ` (${dayShift > 0 ? "+" : ""}${dayShift} day${Math.abs(dayShift) === 1 ? "" : "s"})`;
+    return `${rowLabel(r)} (${abbr}): ${clock(r.zone, w.startMs)} - ${clock(r.zone, w.endMs)} ${abbr}${note}`;
+  }).join("\n"));
+  return [heading, blocks.join("\n\n")].join("\n");
 }
 
+const dayNumber = (p: LocalParts) => Math.round(Date.UTC(p.year, p.month - 1, p.day) / 86_400_000);
 
 // ── Busy time (read-only free/busy display) ────────────────────────────────────────────────────
 /** Sort and merge touching/overlapping intervals; drops empty ones. */

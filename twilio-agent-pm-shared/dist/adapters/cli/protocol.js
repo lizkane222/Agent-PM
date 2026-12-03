@@ -36,7 +36,7 @@ export const CommandEnvelopeSchema = z.object({
     // outputPath is required: caller supplies a writable path; result is written there.
     outputPath: z.string().min(1),
     // payload is command-specific; validated per-command inside the handler.
-    payload: z.record(z.unknown()),
+    payload: z.record(z.string(), z.unknown()),
 });
 export function statusLine(fields) {
     return JSON.stringify(fields);

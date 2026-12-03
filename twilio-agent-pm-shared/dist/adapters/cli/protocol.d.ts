@@ -1,19 +1,47 @@
 import { z } from "zod";
-export declare const CommandNameSchema: z.ZodEnum<["getTitleRole", "dueDateGroup", "getRsvp", "fileIcon", "attachLinkIcon", "fmtBytes", "fmtTime", "formatArr", "calendarEventDisplay", "matchResourceLabel", "isTokenExpired", "toggleExportItem", "canvasFind", "canvasRemove", "canvasReducer", "claudeSkillTransition", "agentSkillTransition"]>;
+export declare const CommandNameSchema: z.ZodEnum<{
+    getTitleRole: "getTitleRole";
+    dueDateGroup: "dueDateGroup";
+    getRsvp: "getRsvp";
+    fileIcon: "fileIcon";
+    attachLinkIcon: "attachLinkIcon";
+    fmtBytes: "fmtBytes";
+    fmtTime: "fmtTime";
+    formatArr: "formatArr";
+    calendarEventDisplay: "calendarEventDisplay";
+    matchResourceLabel: "matchResourceLabel";
+    isTokenExpired: "isTokenExpired";
+    toggleExportItem: "toggleExportItem";
+    canvasFind: "canvasFind";
+    canvasRemove: "canvasRemove";
+    canvasReducer: "canvasReducer";
+    claudeSkillTransition: "claudeSkillTransition";
+    agentSkillTransition: "agentSkillTransition";
+}>;
 export type CommandName = z.infer<typeof CommandNameSchema>;
 export declare const CommandEnvelopeSchema: z.ZodObject<{
-    command: z.ZodEnum<["getTitleRole", "dueDateGroup", "getRsvp", "fileIcon", "attachLinkIcon", "fmtBytes", "fmtTime", "formatArr", "calendarEventDisplay", "matchResourceLabel", "isTokenExpired", "toggleExportItem", "canvasFind", "canvasRemove", "canvasReducer", "claudeSkillTransition", "agentSkillTransition"]>;
+    command: z.ZodEnum<{
+        getTitleRole: "getTitleRole";
+        dueDateGroup: "dueDateGroup";
+        getRsvp: "getRsvp";
+        fileIcon: "fileIcon";
+        attachLinkIcon: "attachLinkIcon";
+        fmtBytes: "fmtBytes";
+        fmtTime: "fmtTime";
+        formatArr: "formatArr";
+        calendarEventDisplay: "calendarEventDisplay";
+        matchResourceLabel: "matchResourceLabel";
+        isTokenExpired: "isTokenExpired";
+        toggleExportItem: "toggleExportItem";
+        canvasFind: "canvasFind";
+        canvasRemove: "canvasRemove";
+        canvasReducer: "canvasReducer";
+        claudeSkillTransition: "claudeSkillTransition";
+        agentSkillTransition: "agentSkillTransition";
+    }>;
     outputPath: z.ZodString;
     payload: z.ZodRecord<z.ZodString, z.ZodUnknown>;
-}, "strip", z.ZodTypeAny, {
-    command: "getTitleRole" | "dueDateGroup" | "getRsvp" | "fileIcon" | "attachLinkIcon" | "fmtBytes" | "fmtTime" | "formatArr" | "calendarEventDisplay" | "matchResourceLabel" | "isTokenExpired" | "toggleExportItem" | "canvasFind" | "canvasRemove" | "canvasReducer" | "claudeSkillTransition" | "agentSkillTransition";
-    outputPath: string;
-    payload: Record<string, unknown>;
-}, {
-    command: "getTitleRole" | "dueDateGroup" | "getRsvp" | "fileIcon" | "attachLinkIcon" | "fmtBytes" | "fmtTime" | "formatArr" | "calendarEventDisplay" | "matchResourceLabel" | "isTokenExpired" | "toggleExportItem" | "canvasFind" | "canvasRemove" | "canvasReducer" | "claudeSkillTransition" | "agentSkillTransition";
-    outputPath: string;
-    payload: Record<string, unknown>;
-}>;
+}, z.core.$strip>;
 export type CommandEnvelope = z.infer<typeof CommandEnvelopeSchema>;
 export interface StatusLine {
     ok: boolean;

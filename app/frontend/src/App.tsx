@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
-import axios from "axios";
 import Layout from "./components/Layout";
 import AccountsPage from "./pages/AccountsPage";
 import AccountDetailPage from "./pages/AccountDetailPage";
@@ -17,18 +16,17 @@ import SettingsPage from "./pages/SettingsPage";
 import TeamPage from "./pages/TeamPage";
 import ClaudeSkillsPage from "./pages/ClaudeSkillsPage";
 import DiscoverPage from "./pages/DiscoverPage";
+import DiscoverRedirect from "./components/DiscoverRedirect";
 import ProfilePage from "./pages/ProfilePage";
 import AdminDataPage from "./pages/AdminDataPage";
-import { clearTokens, getAccessToken, getRefreshToken, isTokenExpired, storeTokens } from "./lib/auth";
+import { clearTokens, getAccessToken, isTokenExpired, refreshAccessToken } from "./lib/auth";
 import { page, reset } from "./lib/analytics";
-import type { TokenPair } from "./types";
 import { NotificationDefaultsProvider } from "./context/NotificationDefaultsContext";
 import { ExportProvider } from "./context/ExportContext";
 import { FeedbackProvider } from "./context/FeedbackContext";
 import { CurrentUserProvider } from "./context/CurrentUserContext";
 import { CommentProvider } from "./components/comments/CommentContext";
 
-const BASE_URL = import.meta.env["VITE_API_BASE_URL"] ?? "/api/v1";
 
 const PAGE_NAMES: Record<string, string> = {
   "/": "Dashboard",
@@ -39,10 +37,10 @@ const PAGE_NAMES: Record<string, string> = {
   "/team": "Team",
   "/reminders": "Reminders",
   "/skills": "Claude Skills",
-  "/discover": "Discover",
+  "/discovery": "Discovery",
   "/settings": "Settings",
   "/logs": "Logs",
-  "/edit-preview": "Edit Preview",
+  "/layouts": "Edit Preview",
 };
 
 function PageTracker() {
@@ -68,32 +66,21 @@ function AuthedApp({ children }: { children: React.ReactNode }) {
   );
 }
 
-function RequireAuth({ children }: { children: React.ReactNode }) {
+export function RequireAuth({ children }: { children: React.ReactNode }) {
+  // The access token lives only in memory, so after a reload it is empty and the HttpOnly refresh
+  // cookie is exchanged for a new one before anything renders.
   const token = getAccessToken();
-
-  // No token → go to login immediately.
-  const needsRefresh = !!token && isTokenExpired(token);
-  const [ready, setReady] = useState(!needsRefresh && !!token);
-  const [redirectToLogin, setRedirectToLogin] = useState(!token);
+  const [ready, setReady] = useState(!!token && !isTokenExpired(token));
+  const [redirectToLogin, setRedirectToLogin] = useState(false);
 
   useEffect(() => {
     if (ready || redirectToLogin) return;
-    const refresh = getRefreshToken();
-    if (!refresh) {
-      clearTokens();
-      reset();
-      setRedirectToLogin(true);
-      return;
-    }
-    axios
-      .post<TokenPair>(`${BASE_URL}/auth/token/refresh/`, { refresh })
-      .then(({ data }) => {
-        storeTokens(data);
-        setReady(true);
-      })
+    // Single-flight in auth.ts, so StrictMode's second effect run reuses the same request.
+    refreshAccessToken()
+      .then(() => setReady(true))
       .catch(() => {
         clearTokens();
-      reset();
+        reset();
         setRedirectToLogin(true);
       });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -124,13 +111,14 @@ export default function App() {
           <Route path="role/:roleSlug" element={<Navigate to="/profile" replace />} />
           <Route path="reminders" element={<RemindersPage />} />
           <Route path="skills" element={<ClaudeSkillsPage />} />
-          <Route path="discover" element={<DiscoverPage />} />
+          <Route path="discovery" element={<DiscoverPage />} />
+          <Route path="discover" element={<DiscoverRedirect />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="settings/admin-data" element={<AdminDataPage />} />
           {/* Old location — Admin Data now lives under Settings. */}
           <Route path="admin-data" element={<Navigate to="/settings/admin-data" replace />} />
           <Route path="logs" element={<LogsPage />} />
-          <Route path="edit-preview" element={<div className="h-full"><PageBuilder fillParent /></div>} />
+          <Route path="layouts" element={<div className="h-full"><PageBuilder fillParent /></div>} />
           <Route path="profile" element={<ProfilePage />} />
           <Route path="profile/:memberId" element={<ProfilePage />} />
         </Route>

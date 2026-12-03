@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { AccountNote, AirtableActionItem, TeamMember } from "../../types";
 import { accountsApi, airtableApi, schedulerApi, searchApi } from "../../lib/api";
+import { airtableAccountPayload } from "../../lib/accountIds";
 import { renderNoteInline, handleLinkPaste } from "../../lib/noteHelpers";
 import { useCurrentUser } from "../../context/CurrentUserContext";
 import { useRightClickComment } from "../comments/CommentContext";
 import CommentPreviewList from "../comments/CommentPreviewList";
+import SensitiveText from "../shared/SensitiveText";
+import { lineKeyFor } from "../../lib/sensitiveMatch";
 
 // ── Account Notes helpers ─────────────────────────────────────────────────────
 
@@ -189,8 +192,7 @@ export function AccountNoteRow({
       status: "Open",
       priority: aiPriority,
       due_date: aiDue || null,
-      account: airtableAccountId ?? undefined,
-      account_name: accountName,
+      ...airtableAccountPayload(airtableAccountId, accountName),
       assignee_name: assigneeName,
       assignee_airtable_id: assigneeId,
     } as Parameters<typeof airtableApi.createActionItem>[0])
@@ -311,7 +313,7 @@ export function AccountNoteRow({
               return (
                 <div key={li} style={isSub ? { display: "flex", alignItems: "flex-start", gap: "5px", marginLeft: "12px", marginTop: li > 0 ? "2px" : undefined } : { marginTop: li > 0 ? "2px" : undefined }}>
                   {isSub && <span style={{ width: "4px", height: "4px", borderRadius: "50%", background: "#9ca3af", flexShrink: 0, marginTop: "8px" }} />}
-                  <span>{renderNoteInline(content)}</span>
+                  <SensitiveText resourceType="account_note" resourceId={note.id} field="content" lineKey={lineKeyFor(line)} text={content} renderPlain={renderNoteInline} />
                 </div>
               );
             })}

@@ -58,7 +58,7 @@ describe("deepCloneNode", () => {
 
 // ── RichText props.html — sanitization invariant (security fix G1) ────────────
 //
-// The schema stores props.html as-is (z.record(z.unknown())). These tests
+// The schema stores props.html as-is (z.record(z.string(), z.unknown())). These tests
 // confirm that XSS payloads round-trip through CanvasNodeSchema without error
 // or corruption — the package correctly treats them as opaque data.
 // Sanitization is the responsibility of the rendering surface (NodeRenderer).

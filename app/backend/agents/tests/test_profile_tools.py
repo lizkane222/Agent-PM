@@ -15,6 +15,7 @@ from asgiref.sync import async_to_sync
 
 from agents import tool_policy as policy
 from agents.mcp_server import mcp_server
+from agents.tests.helpers_private import stored_text
 from integrations.models import GoogleWriteLog
 from team.models import LeftNote, Notification, TeamMember, UserProfile
 from realtime.voice_policy import VOICE_CONFIRM_TOOLS, spoken_summary
@@ -51,8 +52,12 @@ class EmailPersonTests(_Base):
         r = run("email_person", self.me, person="Ana Diaz")
         self.assertEqual(r["status"], "found")
         self.assertFalse(r["sent"])
-        self.assertTrue(r["compose_url"].startswith("https://mail.google.com/mail/?view=cm"))
-        self.assertIn("to=ana@twilio.com", r["compose_url"])
+        # The address and the link built from it are in the private result, not what the model reads.
+        self.assertNotIn("compose_url", r)
+        self.assertNotIn("ana@twilio.com", str(r))
+        link = stored_text(r)
+        self.assertIn("https://mail.google.com/mail/?view=cm", link)
+        self.assertIn("to=ana@twilio.com", link)
 
     def test_sends_and_writes_nothing(self):
         run("email_person", self.me, person="Ana Diaz")

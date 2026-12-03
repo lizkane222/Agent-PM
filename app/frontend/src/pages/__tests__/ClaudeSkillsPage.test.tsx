@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import { describe, it, expect, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { http, HttpResponse } from "msw";
+import { requestCacheStats } from "../../lib/requestCache";
 import { server } from "../../test/msw-server";
 import ClaudeSkillsPage from "../ClaudeSkillsPage";
 import { mockAgentSkill } from "../../test/handlers/skills";
@@ -425,7 +426,7 @@ describe("Use in Chat and Use in Voice Session are on every skills tab", () => {
     } finally { window.removeEventListener("voice-launch", on); }
   });
 
-  it("Agent Capabilities tab: an example still sends to chat when clicked", () => {
+  it("Agent Capabilities tab: an example still sends to chat when clicked", async () => {
     const sent: string[] = [];
     const on = (e: Event) => sent.push((e as CustomEvent).detail.text);
     window.addEventListener("chat-inject", on);
@@ -434,6 +435,8 @@ describe("Use in Chat and Use in Voice Session are on every skills tab", () => {
       fireEvent.click(entryButton("Time Logging (Cloud Coach)"));
       fireEvent.click(screen.getByText(/Log my time for this week to Cloud Coach/));
       expect(sent).toEqual(["Log my time for this week to Cloud Coach"]);
+      // The mount fired requests; let them land now so they cannot leak into the next test's cache.
+      await waitFor(() => expect(requestCacheStats().inFlight).toBe(0));
     } finally { window.removeEventListener("chat-inject", on); }
   });
 });

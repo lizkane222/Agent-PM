@@ -43,6 +43,9 @@ export default function SkillRunDialog({
   const [busy, setBusy] = useState<LaunchMode | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+  /** Customer/people lookups the server kept out of Claude for this launch (0 when the server says nothing). */
+  const [privateSets, setPrivateSets] = useState(0);
+  const launched = warnings.length > 0 || privateSets > 0;
 
   const needsAccounts = !!defaults.needs_accounts;
   const customIncomplete = askDateRange && timeframe === CUSTOM_TIMEFRAME && !dateRange;
@@ -63,11 +66,17 @@ export default function SkillRunDialog({
       if (which !== "voice") {
         const { data } = await agentSkillsApi.run(skill.id, input);
         injectToChat(data.prompt, data.run_id, which === "run");
+        const kept = data.private_results?.length ?? 0;
+        if (kept) setPrivateSets(kept);
         if (data.warnings.length) { setWarnings(data.warnings); return; }
+        if (kept) return;
       } else {
         const { data } = await agentSkillsApi.voiceStart(skill.id, input);
         launchVoice({ key: data.key, script: data.script, title: skill.name });
+        const kept = data.private_results?.length ?? 0;
+        if (kept) setPrivateSets(kept);
         if (data.warnings.length) { setWarnings(data.warnings); return; }
+        if (kept) return;
       }
       onClose();
     } catch (e) {
@@ -156,6 +165,11 @@ export default function SkillRunDialog({
         )}
 
         {error && <div role="alert" style={{ padding: "10px 14px", borderRadius: "7px", fontSize: "0.8125rem", background: "rgba(239,68,68,0.08)", color: "#dc2626" }}>{error}</div>}
+        {privateSets > 0 && (
+          <p role="status" data-testid="private-sets-note" style={{ margin: 0, fontSize: "0.8125rem", color: "var(--text-secondary, #666)" }}>
+            🔒 {privateSets} customer/people data set{privateSets === 1 ? " is" : "s are"} kept out of Claude. If the skill needs Claude to read {privateSets === 1 ? "it" : "them"} you'll be asked.
+          </p>
+        )}
         {warnings.length > 0 && (
           <div role="status" style={{ padding: "10px 14px", borderRadius: "7px", fontSize: "0.8125rem", background: "rgba(234,179,8,0.12)", color: "#92400e" }}>
             Launched, with notes:
@@ -165,9 +179,9 @@ export default function SkillRunDialog({
 
         <div style={{ display: "flex", gap: "10px", justifyContent: "flex-end" }}>
           <button type="button" onClick={onClose} style={{ padding: "7px 16px", borderRadius: "7px", border: "1px solid rgba(0,0,0,0.15)", background: "transparent", cursor: "pointer", fontFamily: "var(--font-base)", fontWeight: 600 }}>
-            {warnings.length ? "Close" : "Cancel"}
+            {launched ? "Close" : "Cancel"}
           </button>
-          {!warnings.length && ([
+          {!launched && ([
             { which: "run" as const, text: "Run skill", busyText: "Running…", hint: "Put it in chat and send it now" },
             { which: "chat" as const, text: "Send to chat", busyText: "Sending…", hint: "Put it in the chat box so you can edit it first" },
             { which: "voice" as const, text: "Start voice session", busyText: "Starting…", hint: "Talk it through in a voice session" },

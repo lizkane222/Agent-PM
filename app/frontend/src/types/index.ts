@@ -12,7 +12,7 @@ export interface AuthUser {
 }
 
 // ── Agent (moved to types/agents.ts — re-exported here for backwards compat) ────
-export type { SessionParticipant, AgentSession, AgentMessage, ToolCall, AgentSkill, AgentSkillStatus, AgentSkillVisibility, AgentSkillScript, AgentTool, SkillContextRecord, SlackSource, SkillContextDefaults, SkillTemplate, AgentSkillAttachment, SkillRunInput, SkillRunResult, KeywordTemplate, KeywordExpansion, SlackConversations, SkillPageKey, PagePin, SkillRunStatus, SkillRunRow, SkillRunEventRow, SkillRunDetail } from "./agents";
+export type { SessionParticipant, AgentSession, AgentMessage, ToolCall, AgentSkill, AgentSkillStatus, AgentSkillVisibility, AgentSkillScript, AgentTool, SkillContextRecord, SlackSource, SkillContextDefaults, SkillTemplate, AgentSkillAttachment, SkillRunInput, SkillRunResult, KeywordTemplate, KeywordExpansion, SlackConversations, SkillPageKey, PagePin, SkillRunStatus, SkillRunRow, SkillRunEventRow, SkillRunDetail, PrivateResult, PrivateResultColumn, PrivateResultCell, PrivateSendRequest } from "./agents";
 
 // ── Scheduler (moved to types/scheduler.ts — re-exported here for backwards compat) ────
 export type { Reminder, ReminderLink, ReminderLinkOption, ReminderLinkType, ReminderOccurrence, ReminderRecipientChoices, ReminderRecipientOption, ReminderStatus, ReminderResourceType, CalendarEvent, MeetingNote, Attendee } from "./scheduler";
@@ -76,7 +76,6 @@ export interface AgentActivityEvent {
 export interface SyncToken {
   token: string;
   identity: string;
-  sync_service_sid: string;
 }
 
 export interface VoiceSession {
@@ -104,6 +103,8 @@ export type {
   AccountNote,
   AccountQuickLink,
   AccountArtifact,
+  ArtifactNote,
+  ArtifactPreviewResult,
   AccountProject,
   ProjectMember,
   AccountTicket,
@@ -382,7 +383,7 @@ export type {
 export type { FeedbackStatus, FeedbackComment, FeedbackItem } from "./feedback";
 
 // ── Discover (moved to types/discover.ts — re-exported here for backwards compat) ────
-export type { DiscoverApplet, AppletCategory, ItemType, UrlStatus } from "./discover";
+export type { DiscoverApplet, AppletCategory, ItemType, UrlStatus, DiscoverTag, AppletPin } from "./discover";
 
 // ── Action item steps ─────────────────────────────────────────────────────────
 export type { StepStatus, ActionItemStep } from "./action_items";

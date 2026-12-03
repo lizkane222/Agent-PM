@@ -144,6 +144,7 @@
   --surface-card:      #ffffff;
   --chat-agent-bubble: #ffffff;
   --surface-subtle:    #f9fafb;
+  --row-hover:         rgba(15, 23, 42, 0.07);  /* a hovered list row: slightly darker than its surface */
   --surface-subtle-2:  #f3f4f6;
   --surface-subtle-3:  #fafafa;
   --surface-subtle-4:  #f4f4f6;
@@ -198,6 +199,7 @@
   --surface-card:      #141c2f;
   --chat-agent-bubble: #28365e;
   --surface-subtle:    #1c2640;
+  --row-hover:         rgba(255, 255, 255, 0.09);
   --surface-subtle-2:  #212d4a;
   --surface-subtle-3:  #1c2640;
   --surface-subtle-4:  #212d4a;
@@ -358,10 +360,17 @@
   box-sizing: border-box;
 }
 
+:root {
+  /* UI SCALE — the one knob for overall size. 0.8 looks like browser zoom 80%,
+     1 is the original size, 1.1 is 10% bigger. Everything sized in rem (all of
+     Tailwind's text, spacing, widths) follows it. Fixed-px values do not. */
+  --ui-scale: 0.7;
+}
+
 html {
-  /* Fluid base: shrinks from 16px → 12px as viewport narrows (1450px → 1080px).
-     All rem-based Tailwind text-* classes scale with this before wrapping. */
-  font-size: clamp(12px, 1.1vw, 16px);
+  /* Fluid base: shrinks from 16px → 12px as viewport narrows (1450px → 1080px),
+     then multiplied by --ui-scale. All rem-based Tailwind classes scale with this. */
+  font-size: calc(clamp(12px, 1.1vw, 16px) * var(--ui-scale));
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }

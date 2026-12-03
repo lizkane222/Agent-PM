@@ -13,7 +13,7 @@ class AgentsConfig(AppConfig):
         prompt and skills catalog are all derived from `mcp_server`, so registering here
         reaches every consumer.
         """
-        from . import people_tools, profile_tools, record_tools
+        from . import data_tools, people_tools, profile_tools, record_tools
         from .mcp_server import mcp_server
 
         people_tools.register(mcp_server)
@@ -22,3 +22,6 @@ class AgentsConfig(AppConfig):
         # Create/read/update tools for every other user-facing record, each routed through
         # the app's own REST view (agents.rest_bridge). No delete tools — by design.
         record_tools.register(mcp_server)
+        # Server-side retrieval/shaping/export of customer and people data that must not reach Claude
+        # (agents/private_results.py): list_account_people, query_account_records, transform_private_result, ...
+        data_tools.register(mcp_server)

@@ -226,7 +226,7 @@ class GenCsatShapeTests(APITestCase):
         """Every lookup returns a full 40 rows of 1,500 characters, as a busy account would."""
         from unittest.mock import patch
 
-        def expand(user, kw):
+        def expand(user, kw, today=None, full=False):
             return {"raw": kw["raw"], "ok": True, "label": "Meeting notes", "account": kw.get("account"),
                     "range": None, "total": 40, "rows": [{"note": "n" * 1500} for _ in range(40)]}
 

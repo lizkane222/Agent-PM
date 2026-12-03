@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { render } from "@testing-library/react";
-import { ArtifactIcon, fileIconKeyFor } from "../ArtifactIcon";
+import { render, fireEvent } from "@testing-library/react";
+import { ArtifactIcon, ArtifactIconImg, CATALOG_BY_KEY, fileIconKeyFor } from "../ArtifactIcon";
 
 describe("fileIconKeyFor", () => {
   it.each([
@@ -29,16 +29,47 @@ describe("ArtifactIcon precedence", () => {
     expect(container.querySelector("img")!.getAttribute("src")).toBe("http://x/img.png");
   });
 
-  it("falls back to the site's favicon for an unrecognised link", () => {
+  it("uses the site's own favicon for an unrecognised link (never a third-party service)", () => {
     const { container } = render(
-      <ArtifactIcon artifactType="link" mime="" name="Wiki" url="https://wiki.acme-corp.io/page" iconKey="link" />,
+      <ArtifactIcon artifactType="link" mime="" name="Wiki" url="https://wiki.acme-corp.io/page?x=1" iconKey="link" />,
     );
-    expect(container.querySelector("img")!.getAttribute("src")).toContain("favicons?sz=32&domain=wiki.acme-corp.io");
+    const src = container.querySelector("img")!.getAttribute("src")!;
+    expect(src).toBe("https://wiki.acme-corp.io/favicon.ico");
+    expect(src).not.toContain("google.com");
   });
 
-  it("also uses the favicon when no icon key is stored", () => {
-    const { container } = render(<ArtifactIcon artifactType="link" mime="" name="Wiki" url="https://example.org" iconKey="" />);
-    expect(container.querySelector("img")!.getAttribute("src")).toContain("domain=example.org");
+  it("also uses the site's favicon when no icon key is stored", () => {
+    const { container } = render(<ArtifactIcon artifactType="link" mime="" name="Wiki" url="https://example.org/a/b" iconKey="" />);
+    expect(container.querySelector("img")!.getAttribute("src")).toBe("https://example.org/favicon.ico");
+  });
+
+  it("falls back to the link emoji when the site has no favicon", () => {
+    const { container } = render(<ArtifactIcon artifactType="link" mime="" name="Wiki" url="https://wiki.acme-corp.io/page" iconKey="link" />);
+    fireEvent.error(container.querySelector("img")!);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toBe("🔗");
+  });
+
+  it("an internal host keeps its port in the favicon url and is requested only from itself", () => {
+    const { container } = render(<ArtifactIcon artifactType="link" mime="" name="Int" url="http://tools.corp.internal:8443/x" iconKey="link" />);
+    expect(container.querySelector("img")!.getAttribute("src")).toBe("http://tools.corp.internal:8443/favicon.ico");
+  });
+
+  it("ArtifactIconImg shows the site's favicon for the generic link entry when given the url (picker, attachments)", () => {
+    const { container } = render(<ArtifactIconImg entry={CATALOG_BY_KEY["link"]} size={14} url="https://wiki.acme-corp.io/p" />);
+    expect(container.querySelector("img")!.getAttribute("src")).toBe("https://wiki.acme-corp.io/favicon.ico");
+    fireEvent.error(container.querySelector("img")!);
+    expect(container.textContent).toBe("🔗");
+  });
+
+  it("ArtifactIconImg keeps a recognised service's icon even when given a url", () => {
+    const { container } = render(<ArtifactIconImg entry={CATALOG_BY_KEY["slack"]} size={14} url="https://acme.slack.com/x" />);
+    expect(container.querySelector("img")!.getAttribute("src")).toContain("domain=slack.com");
+  });
+
+  it("ArtifactIconImg never requests a favicon for a non-http url", () => {
+    const { container } = render(<ArtifactIconImg entry={CATALOG_BY_KEY["link"]} size={14} url="javascript:alert(1)" />);
+    expect(container.querySelector("img")).toBeNull();
   });
 
   it("keeps a recognised service icon rather than a generic favicon", () => {

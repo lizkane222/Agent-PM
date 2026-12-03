@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import type { GmailThread } from "../../lib/api";
+import { getAccessToken } from "../../lib/auth";
 
 function openInGmail(subject: string, body: string) {
   const url = `https://mail.google.com/mail/?view=cm&fs=1&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
@@ -27,7 +28,7 @@ export function ThreadChatPanel({ thread, onClose }: { thread: GmailThread; onCl
         .map(m => `From: ${m.from}\nDate: ${m.date}\n\n${m.body}`)
         .join("\n\n---\n\n")
         .slice(0, 8000);
-      const token = localStorage.getItem("agentpm_access");
+      const token = getAccessToken();
       const baseUrl = (import.meta.env["VITE_API_BASE_URL"] as string) ?? "/api/v1";
       const res = await fetch(`${baseUrl}/agents/sessions/send/`, {
         method: "POST",

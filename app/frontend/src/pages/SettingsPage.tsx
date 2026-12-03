@@ -870,7 +870,7 @@ export default function SettingsPage() {
       {/* Twilio */}
       <section className="bg-white rounded-lg border border-gray-200 shadow-sm">
         <div className="px-6 py-4 border-b border-gray-100">
-          <h2 className="text-sm font-semibold text-[var(--twilio-navy)]">Twilio Voice & Sync</h2>
+          <h2 className="text-sm font-semibold text-[var(--twilio-navy)]">Twilio Voice</h2>
           <p className="text-sm text-[var(--twilio-navy)] mt-0.5">
             Twilio credentials are configured via environment variables on the server.
           </p>
@@ -878,12 +878,11 @@ export default function SettingsPage() {
         <div className="px-6 py-4 text-sm text-[var(--twilio-navy)] space-y-2">
           <p>
             Set <code className="bg-gray-100 px-1 rounded text-sm">TWILIO_ACCOUNT_SID</code>,{" "}
-            <code className="bg-gray-100 px-1 rounded text-sm">TWILIO_AUTH_TOKEN</code>, and{" "}
-            <code className="bg-gray-100 px-1 rounded text-sm">TWILIO_SYNC_SERVICE_SID</code> in
+            <code className="bg-gray-100 px-1 rounded text-sm">TWILIO_AUTH_TOKEN</code> in
             your <code className="bg-gray-100 px-1 rounded text-sm">.env</code> file.
           </p>
           <p className="text-[var(--twilio-navy)] text-sm">
-            The Sync token endpoint is at{" "}
+            The Voice token endpoint is at{" "}
             <code className="bg-gray-100 px-1 rounded">/api/v1/realtime/sync-token/</code>.
           </p>
         </div>
@@ -1221,7 +1220,7 @@ export default function SettingsPage() {
           </p>
           {editAppEnabled && (
             <Link
-              to="/edit-preview"
+              to="/layouts"
               className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--twilio-blue)] hover:underline"
             >
               Open Edit Page

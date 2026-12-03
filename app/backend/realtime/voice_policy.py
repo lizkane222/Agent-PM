@@ -95,9 +95,23 @@ def _week_phrase(week_start: str) -> str:
     return f"the week of {cleaned}" if cleaned else "this week"
 
 
+def _private_send_phrase(arguments: dict) -> str:
+    """"send 41 meeting notes for Siemens to Claude ..." — row count and kind come from the stored result's metadata."""
+    from agents import private_results
+
+    meta = private_results.meta_for_speech((arguments or {}).get("result_id")) or {}
+    n = meta.get("row_count")
+    cap = min(int((arguments or {}).get("max_rows") or private_results.send_max_rows()), private_results.send_max_rows())
+    count = min(n, cap) if isinstance(n, int) else None
+    kind = (meta.get("kind") or "").replace("_", " ").strip() or "private rows"
+    account = f" for {meta['account']}" if meta.get("account") else ""
+    what = f"{count} {kind}{account}" if count is not None else "the private results you asked about"
+    return f"send {what} to Claude so it can read them. That is customer or people data Claude normally never sees"
+
+
 @dataclass(frozen=True)
 class ConfirmSpec:
-    category: Literal["destructive", "outbound"]
+    category: Literal["destructive", "outbound", "privacy"]
     summarize: Callable[[dict], str]
 
 
@@ -144,6 +158,13 @@ VOICE_CONFIRM_TOOLS: dict[str, ConfirmSpec] = {
     "leave_note_for": ConfirmSpec(
         "outbound",
         lambda a: f"leave a note for {_label(a, 'person')} saying: {_trim(a.get('note', ''))}",
+    ),
+    # "privacy": nothing leaves the platform, but the caller is deciding what a model may READ. Customer and
+    # people data is kept out of Claude (agents/private_results.py); the only way in is this spoken yes, and
+    # the question says how many rows and of what kind so a misheard request is audible.
+    "send_private_result_to_claude": ConfirmSpec(
+        "privacy",
+        lambda a: _private_send_phrase(a),
     ),
 }
 

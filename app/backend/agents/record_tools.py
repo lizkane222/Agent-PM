@@ -139,7 +139,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                        "resource_id", "resource_label", "notify_in_app", "notify_slack",
                        "notify_push", "notify_sms")
 
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({
         "status": {"type": "string", "enum": ["pending", "sent", "dismissed", "snoozed"]},
         "search": {"type": "string", "description": "Text to match in the title or body."},
         "limit": _LIMIT_PROP,
@@ -152,7 +152,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         rows = rest_bridge.results(data)[: _limit(limit)]
         return {"status": "ok", "count": len(rows), "reminders": [_pick(r, *REMINDER_FIELDS) for r in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "title": {"type": "string", "maxLength": 500},
         "due_at": {"type": "string", "description": "When to remind, ISO 8601 with offset, e.g. 2026-10-20T09:00:00-07:00."},
         "body": {"type": "string"},
@@ -174,7 +174,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         ))
         return {"status": "created", "reminder": _pick(data, *REMINDER_FIELDS)}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "reminder_id": {"type": "integer"},
         "title": {"type": "string", "maxLength": 500},
         "due_at": {"type": "string", "description": "ISO 8601 with offset. Setting a new time re-arms a sent or snoozed reminder."},
@@ -199,7 +199,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "updated", "reminder": _pick(data, *REMINDER_FIELDS)}
 
     # ── Account notes & quick links ──────────────────────────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP, "limit": _LIMIT_PROP}, ["account_name"]))
+    @tool(group="read", data_class="private", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP, "limit": _LIMIT_PROP}, ["account_name"]))
     @_run
     def list_account_notes(account_name, limit=None):
         """List the notes logged on one of your accounts, newest first."""
@@ -208,7 +208,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "account_name": acct["company_name"],
                 "notes": [_pick(n, "id", "content", "author_username", "created_at") for n in rows[: _limit(limit)]]}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "note_id": {"type": "integer"}, "content": {"type": "string"},
     }, ["note_id", "content"]))
     @_run
@@ -217,7 +217,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("PATCH", f"accounts/notes/{note_id}/", action="edit that note", data={"content": content})
         return {"status": "updated", "note": _pick(data, "id", "content", "updated_at")}
 
-    @tool(group="read", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP}, ["account_name"]))
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP}, ["account_name"]))
     @_run
     def list_quick_links(account_name):
         """List the quick links (bookmarked URLs) on one of your accounts."""
@@ -226,7 +226,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "account_name": acct["company_name"],
                 "quick_links": [_pick(q, "id", "name", "url", "position") for q in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "account_name": _ACCOUNT_PROP, "name": {"type": "string", "maxLength": 300}, "url": {"type": "string"},
     }, ["account_name", "name", "url"]))
     @_run
@@ -237,7 +237,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data={"name": name, "url": url})
         return {"status": "created", "account_name": acct["company_name"], "quick_link": _pick(data, "id", "name", "url")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "quick_link_id": {"type": "integer"}, "name": {"type": "string", "maxLength": 300}, "url": {"type": "string"},
     }, ["quick_link_id"]))
     @_run
@@ -251,7 +251,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
     # ── Artifacts (links only) ───────────────────────────────────────────────
     ARTIFACT_FIELDS = ("id", "name", "artifact_type", "url", "description", "uploaded_by_username", "created_at")
 
-    @tool(group="read", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP, "limit": _LIMIT_PROP}, ["account_name"]))
+    @tool(group="read", data_class="mixed", private_fields=('description',), skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP, "limit": _LIMIT_PROP}, ["account_name"]))
     @_run
     def list_artifacts(account_name, limit=None):
         """List the artifacts (links and files) attached to one of your accounts."""
@@ -260,7 +260,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "account_name": acct["company_name"],
                 "artifacts": [_pick(a, *ARTIFACT_FIELDS) for a in rows[: _limit(limit)]]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="mixed", private_fields=('description',), skill_safe=True, schema=_obj({
         "account_name": _ACCOUNT_PROP,
         "name": {"type": "string", "maxLength": 300},
         "url": {"type": "string", "description": "The link. File uploads are not available to the agent; add files in the app."},
@@ -276,7 +276,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data=_clean(artifact_type="link", name=name, url=url, description=description))
         return {"status": "created", "account_name": acct["company_name"], "artifact": _pick(data, *ARTIFACT_FIELDS)}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="mixed", private_fields=('description',), skill_safe=True, schema=_obj({
         "artifact_id": {"type": "integer"}, "name": {"type": "string", "maxLength": 300},
         "url": {"type": "string"}, "description": {"type": "string"},
     }, ["artifact_id"]))
@@ -291,7 +291,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
     # ── Customer contacts & their notes ──────────────────────────────────────
     CONTACT_FIELDS = ("id", "name", "role", "email", "description", "notes_count")
 
-    @tool(group="read", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP}, ["account_name"]))
+    @tool(group="read", data_class="private", skill_safe=True, schema=_obj({"account_name": _ACCOUNT_PROP}, ["account_name"]))
     @_run
     def list_customer_contacts(account_name):
         """List the customer-side contacts on one of your accounts."""
@@ -301,7 +301,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "account_name": acct["company_name"],
                 "contacts": [_pick(c, *CONTACT_FIELDS) for c in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="mixed", private_fields=('email', 'description'), skill_safe=True, schema=_obj({
         "account_name": _ACCOUNT_PROP, "name": {"type": "string", "maxLength": 300},
         "role": {"type": "string", "maxLength": 200}, "email": {"type": "string"},
         "description": {"type": "string"},
@@ -314,7 +314,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data=_clean(account=acct["id"], name=name, role=role, email=email, description=description))
         return {"status": "created", "account_name": acct["company_name"], "contact": _pick(data, *CONTACT_FIELDS)}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="mixed", private_fields=('email', 'description'), skill_safe=True, schema=_obj({
         "contact_id": {"type": "integer"}, "name": {"type": "string", "maxLength": 300},
         "role": {"type": "string", "maxLength": 200}, "email": {"type": "string"},
         "description": {"type": "string"},
@@ -327,7 +327,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("PATCH", f"accounts/contacts/{contact_id}/", action="update the contact", data=patch)
         return {"status": "updated", "contact": _pick(data, *CONTACT_FIELDS)}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "contact_id": {"type": "integer"}, "content": {"type": "string"},
     }, ["contact_id", "content"]))
     @_run
@@ -336,7 +336,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("POST", f"accounts/contacts/{contact_id}/notes/", action="add the note", data={"content": content})
         return {"status": "created", "note": _pick(data, "id", "content", "created_at")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "note_id": {"type": "integer"}, "content": {"type": "string"},
     }, ["note_id", "content"]))
     @_run
@@ -348,7 +348,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
     # ── Projects, goals, project members ─────────────────────────────────────
     PROJECT_FIELDS = ("id", "name", "kind", "description", "url", "sf_project_id", "goal_ids", "action_ids", "meeting_ids")
 
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({
         "account_name": _ACCOUNT_PROP, "kind": {"type": "string", "enum": ["project", "goal"]},
     }, ["account_name"]))
     @_run
@@ -362,7 +362,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "account_name": acct["company_name"],
                 "projects": [_pick(p, *PROJECT_FIELDS) for p in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "account_name": _ACCOUNT_PROP, "name": {"type": "string", "maxLength": 512},
         "kind": {"type": "string", "enum": ["project", "goal"], "default": "project"},
         "description": {"type": "string"}, "url": {"type": "string", "maxLength": 2048},
@@ -383,7 +383,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
             result["attached_to_project"] = parent_project_id
         return result
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "project_id": {"type": "integer"}, "name": {"type": "string", "maxLength": 512},
         "description": {"type": "string"}, "url": {"type": "string", "maxLength": 2048},
         "sf_project_id": {"type": "string", "maxLength": 32},
@@ -405,7 +405,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("PATCH", f"accounts/projects/{project_id}/", action="update the project", data=patch)
         return {"status": "updated", "project": _pick(data, *PROJECT_FIELDS)}
 
-    @tool(group="read", skill_safe=True, schema=_obj({"project_id": {"type": "integer"}}, ["project_id"]))
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({"project_id": {"type": "integer"}}, ["project_id"]))
     @_run
     def list_project_members(project_id):
         """List who is on a project and their roles."""
@@ -415,7 +415,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
 
     # Not skill-safe: when the project is linked to Salesforce this also writes the person into
     # Cloud Coach, a third-party system — a saved workflow should not do that on its own.
-    @tool(group="create", skill_safe=False, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=False, schema=_obj({
         "project_id": {"type": "integer"}, "person_name": {"type": "string", "description": "The team member's name."},
         "role": {"type": "string", "maxLength": 150},
     }, ["project_id", "person_name"]))
@@ -437,7 +437,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                 "cloud_coach": data.get("cloud_coach")}
 
     # ── Action-item steps, dependencies, link attachments ────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({"airtable_id": {"type": "string"}}, ["airtable_id"]))
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({"airtable_id": {"type": "string"}}, ["airtable_id"]))
     @_run
     def list_action_item_steps(airtable_id):
         """List the checklist steps on an action item."""
@@ -445,7 +445,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         rows = rest_bridge.results(_req("GET", "airtable/steps/", action="list steps", params={"action_item": pk}))
         return {"status": "ok", "steps": [_pick(s, "id", "title", "status", "order") for s in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "airtable_id": {"type": "string"}, "title": {"type": "string", "maxLength": 512},
     }, ["airtable_id", "title"]))
     @_run
@@ -457,7 +457,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data={"action_item": pk, "title": title, "order": len(existing)})
         return {"status": "created", "step": _pick(data, "id", "title", "status", "order")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "step_id": {"type": "integer"}, "title": {"type": "string", "maxLength": 512},
         "status": {"type": "string", "enum": ["Open", "Done", "Blocked", "Archived"]},
     }, ["step_id"]))
@@ -469,7 +469,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("PATCH", f"airtable/steps/{step_id}/", action="update the step", data=patch)
         return {"status": "updated", "step": _pick(data, "id", "title", "status")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "airtable_id": {"type": "string", "description": "The action item that is blocked."},
         "waiting_on_airtable_id": {"type": "string", "description": "The action item it is waiting on."},
     }, ["airtable_id", "waiting_on_airtable_id"]))
@@ -482,7 +482,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data={"waiting_on_id": other})
         return {"status": "updated", "airtable_id": airtable_id, "waiting_on": data.get("waiting_on")}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "airtable_id": {"type": "string"}, "name": {"type": "string"},
         "url": {"type": "string"},
         "artifact_id": {"type": "integer", "description": "Optional: an existing account artifact this link comes from."},
@@ -498,7 +498,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "created", "attachment": _pick(data, "id", "name", "url")}
 
     # ── Meeting notes (bullets on a calendar event) ──────────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({"event_id": {"type": "integer"}}, ["event_id"]))
+    @tool(group="read", data_class="private", skill_safe=True, schema=_obj({"event_id": {"type": "integer"}}, ["event_id"]))
     @_run
     def list_meeting_notes(event_id):
         """List the bullet notes taken on one of your calendar events."""
@@ -506,7 +506,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                                         params={"event": event_id}))
         return {"status": "ok", "notes": [_pick(n, "id", "text", "due_date", "author_display", "created_at") for n in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "event_id": {"type": "integer"}, "text": {"type": "string"},
         "due_date": {"type": "string", "description": "YYYY-MM-DD, for a follow-up bullet."},
     }, ["event_id", "text"]))
@@ -520,7 +520,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                                 due_date=due_date, position=len(existing)))
         return {"status": "created", "note": _pick(data, "id", "text", "due_date")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "note_id": {"type": "integer"}, "text": {"type": "string"},
         "due_date": {"type": "string", "description": "YYYY-MM-DD"},
     }, ["note_id"]))
@@ -538,7 +538,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
     COMMENT_TYPES = ["account", "airtable_account", "action_item", "action_item_step", "meeting",
                      "calendar_event", "reminder", "task", "account_note", "artifact", "meeting_note"]
 
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="private", skill_safe=True, schema=_obj({
         "resource_type": {"type": "string", "enum": COMMENT_TYPES},
         "resource_id": {"type": "integer", "description": "The record's numeric id."},
     }, ["resource_type", "resource_id"]))
@@ -552,7 +552,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     "replies": [_pick(r, "id", "content", "author_display", "created_at") for r in c.get("replies") or []]}
         return {"status": "ok", "comments": [shape(c) for c in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "resource_type": {"type": "string", "enum": COMMENT_TYPES},
         "resource_id": {"type": "integer"},
         "content": {"type": "string"},
@@ -566,7 +566,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                                 content=content, parent=reply_to_comment_id))
         return {"status": "created", "comment": _pick(data, "id", "content", "created_at")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "comment_id": {"type": "integer"}, "content": {"type": "string"},
     }, ["comment_id", "content"]))
     @_run
@@ -580,7 +580,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
     TASK_STATUS = ["backlog", "todo", "in_progress", "review", "done", "archived"]
     TASK_PRIORITY = ["urgent", "high", "normal", "low"]
 
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({
         "view": {"type": "string", "enum": ["mine", "team"], "default": "mine"},
         "status": {"type": "string", "enum": TASK_STATUS}, "limit": _LIMIT_PROP,
     }))
@@ -591,7 +591,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                                         params=_clean(view=view, status=status)))
         return {"status": "ok", "tasks": [_pick(t, *TASK_FIELDS) for t in rows[: _limit(limit)]]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "title": {"type": "string", "maxLength": 500}, "description": {"type": "string"},
         "status": {"type": "string", "enum": TASK_STATUS}, "priority": {"type": "string", "enum": TASK_PRIORITY},
         "due_date": {"type": "string", "description": "YYYY-MM-DD"},
@@ -606,7 +606,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         ))
         return {"status": "created", "task": _pick(data, *TASK_FIELDS)}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "task_id": {"type": "integer"}, "title": {"type": "string", "maxLength": 500},
         "description": {"type": "string"}, "status": {"type": "string", "enum": TASK_STATUS},
         "priority": {"type": "string", "enum": TASK_PRIORITY},
@@ -621,7 +621,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "updated", "task": _pick(data, *TASK_FIELDS)}
 
     # ── Feedback ─────────────────────────────────────────────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({
         "status": {"type": "string", "enum": ["open", "in_progress", "resolved", "wont_fix"]}, "limit": _LIMIT_PROP,
     }))
     @_run
@@ -633,7 +633,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "ok", "feedback": [_pick(f, "id", "description", "status", "page_url", "created_at")
                                              for f in rows[: _limit(limit)]]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "description": {"type": "string"}, "page_url": {"type": "string", "maxLength": 2000},
     }, ["description"]))
     @_run
@@ -643,7 +643,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
                     data=_clean(description=description, page_url=page_url))
         return {"status": "created", "feedback": _pick(data, "id", "description", "status")}
 
-    @tool(group="create", skill_safe=True, schema=_obj({
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({
         "feedback_id": {"type": "integer"}, "content": {"type": "string"},
     }, ["feedback_id", "content"]))
     @_run
@@ -654,21 +654,21 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "created", "comment": _pick(data, "id", "content")}
 
     # ── Working sessions & page notes ────────────────────────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({}))
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({}))
     @_run
     def list_working_sessions():
         """List your saved working sessions (canvas layouts)."""
         rows = rest_bridge.results(_req("GET", "layouts/working-sessions/", action="list working sessions"))
         return {"status": "ok", "sessions": [_pick(w, "id", "name", "updated_at") for w in rows]}
 
-    @tool(group="create", skill_safe=True, schema=_obj({"name": {"type": "string", "maxLength": 255}}, ["name"]))
+    @tool(group="create", data_class="public", skill_safe=True, schema=_obj({"name": {"type": "string", "maxLength": 255}}, ["name"]))
     @_run
     def create_working_session(name):
         """Create a new, empty working session (canvas) with a name."""
         data = _req("POST", "layouts/working-sessions/", action="create the working session", data={"name": name})
         return {"status": "created", "session": _pick(data, "id", "name")}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "session_id": {"type": "integer"}, "name": {"type": "string", "maxLength": 255},
     }, ["session_id", "name"]))
     @_run
@@ -677,14 +677,14 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         data = _req("PATCH", f"layouts/working-sessions/{session_id}/", action="rename it", data={"name": name})
         return {"status": "updated", "session": _pick(data, "id", "name")}
 
-    @tool(group="read", skill_safe=True, schema=_obj({}))
+    @tool(group="read", data_class="public", skill_safe=True, schema=_obj({}))
     @_run
     def get_page_notes():
         """Read your personal notepad."""
         rows = rest_bridge.results(_req("GET", "layouts/page-notes/", action="read your notepad"))
         return {"status": "ok", "notes": [_pick(n, "id", "content", "account_ref_label", "updated_at") for n in rows]}
 
-    @tool(group="update", skill_safe=True, schema=_obj({
+    @tool(group="update", data_class="public", skill_safe=True, schema=_obj({
         "content": {"type": "string", "description": "The full notepad text (replaces what is there)."},
     }, ["content"]))
     @_run
@@ -699,7 +699,7 @@ def register(mcp_server) -> None:  # noqa: C901 — one flat registry is easier 
         return {"status": "created", "note": _pick(data, "id", "updated_at")}
 
     # ── Team members (read only) ─────────────────────────────────────────────
-    @tool(group="read", skill_safe=True, schema=_obj({
+    @tool(group="read", data_class="mixed", private_fields=('email',), skill_safe=True, schema=_obj({
         "search": {"type": "string", "description": "Name, email, title or department."}, "limit": _LIMIT_PROP,
     }))
     @_run

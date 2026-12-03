@@ -1,32 +1,28 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
-import { storeTokens } from "../lib/auth";
+import { refreshAccessToken } from "../lib/auth";
 import { track } from "../lib/analytics";
 
 /**
- * Landing page for "Sign in with Google". The backend redirects here with the token pair in the
- * URL fragment (never the query string, so it is not sent to a server or logged). Read it, store
- * it, scrub the fragment from the address bar and history, and go home.
+ * Landing page for "Sign in with Google". The backend has already set the HttpOnly refresh cookie and
+ * redirected here with NO token in the URL. Exchange the cookie for an in-memory access token, then go home.
  */
-export function readTokensFromHash(hash: string): { access: string; refresh: string } | null {
-  const params = new URLSearchParams(hash.replace(/^#/, ""));
-  const access = params.get("access");
-  const refresh = params.get("refresh");
-  return access && refresh ? { access, refresh } : null;
-}
-
 export default function AuthCallbackPage() {
   const navigate = useNavigate();
-  const tokens = readTokensFromHash(window.location.hash);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    if (!tokens) return;
-    storeTokens(tokens);
-    track("Signed In", { method: "google" });
-    window.history.replaceState(null, "", window.location.pathname);
-    navigate("/", { replace: true });
+    let cancelled = false;
+    refreshAccessToken()
+      .then(() => {
+        if (cancelled) return;
+        track("Signed In", { method: "google" });
+        navigate("/", { replace: true });
+      })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!tokens) return <Navigate to="/login?error=verification_failed" replace />;
+  if (failed) return <Navigate to="/login?error=verification_failed" replace />;
   return null;
 }

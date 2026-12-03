@@ -150,6 +150,10 @@ def match_event_to_account(
     return None
 
 
+class UnknownAccountError(ValueError):
+    """The account id/name sent with a manual categorization matches nothing."""
+
+
 def set_manual_categorization(
     event_uid: str,
     account_id: int | None,
@@ -158,19 +162,17 @@ def set_manual_categorization(
     apply_to_future: bool = False,
 ) -> CalendarEventAccountLink:
     """Called when the user manually selects an account or a category (Internal/Admin)."""
+    # The calendar's account picker mixes two id spaces (AirtableAccount pk and Django Account pk),
+    # so a bare id cannot be trusted. Resolve like the action-item endpoints do: the NAME wins when
+    # it disagrees with the id, a nonexistent id with no usable name is refused (never silently
+    # saved as "no account", which would also wipe an existing link).
+    from .account_mirror import has_account_input, resolve_airtable_account
+
     account = None
-    if account_id:
-        candidate = AirtableAccount.objects.filter(pk=account_id).first()
-        if candidate:
-            # Verify name matches to prevent cross-model PK collisions:
-            # accounts.Account PKs and AirtableAccount PKs are separate sequences —
-            # the same integer can map to two different companies.
-            if not account_name or candidate.name.lower() == account_name.lower():
-                account = candidate
-            else:
-                account = AirtableAccount.objects.filter(name__iexact=account_name).first()
-        elif account_name:
-            account = AirtableAccount.objects.filter(name__iexact=account_name).first()
+    if has_account_input(account_id) or (account_name or "").strip():
+        account = resolve_airtable_account(pk=account_id, name=account_name)
+        if account is None:
+            raise UnknownAccountError()
 
     link, _ = CalendarEventAccountLink.objects.update_or_create(
         calendar_event_uid=event_uid,

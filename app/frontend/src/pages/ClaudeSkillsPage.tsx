@@ -1921,6 +1921,24 @@ const AGENT_SKILL_DEFS: SkillDef[] = [
       "Run the weekly-update skill for Acme",
     ],
   },
+  {
+    icon: "🔒",
+    name: "Private Data",
+    description: "Customer and people data (contact details, email addresses, meeting summaries, notes, attendee lists) is looked up on the server and shown to you directly; it is never sent to Claude. Claude only learns how many rows there are, and can still filter, de-duplicate, count, join and export them for you. If a task truly needs Claude to read the text, you are asked each time and nothing is sent until you say yes.",
+    ops: [
+      { op: "Read", label: "list_account_people / query_account_records" },
+      { op: "Read", label: "transform_private_result / describe_private_result / export_private_result" },
+      { op: "Read", label: "send_private_result_to_claude" },
+      { op: "Read", label: "read_private_result_aloud" },
+    ],
+    examples: [
+      "Print a list of all the email addresses for everyone on the Siemens account, Twilio team and Siemens team",
+      "Only the Siemens addresses, as one line I can paste into an email",
+      "How many meeting notes does Siemens have from last month?",
+      "Let Claude read those meeting notes and summarise them (you will be asked to approve)",
+    ],
+    deleteNote: "Results are private to you and are forgotten after a week, or sooner if you delete them.",
+  },
 ];
 
 const OP_COLORS: Record<string, { bg: string; color: string }> = {

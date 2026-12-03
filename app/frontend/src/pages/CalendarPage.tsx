@@ -2,6 +2,7 @@
  * CalendarPage — interactive FullCalendar view connected to the backend events API.
  */
 
+import { dedupeAccountMeetings } from "../lib/accountMeetingOverlay";
 import { CalendarAttendees } from "../components/calendar/CalendarAttendees";
 import { useStatusLabels } from "../hooks/useStatusLabels";
 import FullCalendar from "@fullcalendar/react";
@@ -13,27 +14,18 @@ import interactionPlugin from "@fullcalendar/interaction";
 import type { DropArg } from "@fullcalendar/interaction";
 import type { EventClickArg, DateSelectArg, EventInput } from "@fullcalendar/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useScheduledOccurrences } from "../hooks/useScheduledOccurrences";
-import { useActionItemFieldOptions } from "../hooks/useActionItemFieldOptions";
 import DOMPurify from "dompurify";
 import { schedulerApi, integrationsApi, teamApi, airtableApi, accountsApi, salesforceApi } from "../lib/api";
 import { addLog } from "../lib/appLog";
+import { actionItemAccountPayload, airtableAccountOption, appAccountOption, ACCOUNT_NOT_RESOLVED_MESSAGE, buildAccountDirectory, categorizeAccountPayload, emptyAccountDirectory, type AccountDirectory, type AccountOption, type AccountSource, type DjangoAccountRow } from "../lib/accountIds";
 import { logActionItemUpdate } from "../lib/actionItemLog";
 import { useLogGlow } from "../hooks/useLogGlow";
-import { useCurrentUser } from "../context/CurrentUserContext";
 import { useCommentContext } from "../components/comments/CommentContext";
 import CommentCountBadge from "../components/comments/CommentCountBadge";
 import CommentIcon from "../components/CommentIcon";
 import { useAppError } from "../context/AppErrorContext";
 import { useNotificationDefaults } from "../context/NotificationDefaultsContext";
-import { ContextMenu, FocusPinBadge, focusPinMenuItem } from "../components/action-items/ContextMenu";
 import { ActionItemModal } from "../components/account/ActionItemModal";
-import { useFocusPins } from "../hooks/useFocusPins";
-import { useActionItemZoneSets } from "../hooks/useActionItemZoneSets";
-import { SIDEBAR_SECTION_STATUS, groupActionItems, sidebarGroupLabel, DONE_WINDOW_DAYS, isRecentlyDone, type SidebarGroupKey } from "../lib/actionItemSidebarOrder";
-import { useColumnSort } from "../hooks/useStatusArrivalOrder";
-import ColumnSortButton from "../components/account/ColumnSortButton";
-import SidebarFilterFlags from "../components/calendar/SidebarFilterFlags";
 import CalendarSearch from "../components/calendar/CalendarSearch";
 import { eventMatchesQuery } from "../lib/calendarSearch";
 import { useLiveTimers } from "../hooks/useLiveTimers";
@@ -45,15 +37,14 @@ import { findFreeSlots, isCompareEvent, isFreeSlotBand, overlayEvents } from "..
 import { CALENDAR_CHANGED_KEY, cancelLiveTimer, refreshLiveTimers, startLiveTimer } from "../lib/liveTimers";
 import {
   eventSeconds, isLoggableMeeting, itemBelongsToAccount, localDate, localProjectPillId,
-  projectForActionItem, trackedSecondsByDay,
+  trackedSecondsByDay,
 } from "../lib/logTimeRows";
+import { buildProjectIndex, filedProjectForActionItem, filedProjectForEvent } from "../lib/logTimeProjects";
 import DayBar from "../components/calendar/DayBar";
 import MeetingDetail from "../components/calendar/MeetingDetail";
 import AccountsSidebar from "../components/calendar/AccountsSidebar";
 import CreateEventModal from "../components/calendar/CreateEventModal";
 import type { SavePayload } from "../components/calendar/CreateEventModal";
-import RichTextMentionEditor from "../components/shared/RichTextMentionEditor";
-import UrlPillInput from "../components/shared/UrlPillInput";
 import EventColorsPopover from "../components/calendar/EventColorsPopover";
 import { useCalendarColors } from "../hooks/useCalendarColors";
 import { convertEventToActionItemLinked } from "../hooks/useConvert";
@@ -98,7 +89,11 @@ import type { ContentView, EventCategory, NewEventDraft } from "../types/calenda
 import { getRsvp, dateToLocalISO, toLocalISO, addMsToLocalISO } from "twilio-agent-pm-shared";
 import type { RsvpStatus } from "twilio-agent-pm-shared";
 import PinnedSkillsSection from "../components/skills/PinnedSkillsSection";
-import { instantDayKey, localDateKey } from "../lib/timelineDay";
+import ActionItemsSidebar from "../components/calendar/ActionItemsSidebar";
+import { useActionItemList } from "../hooks/useActionItemList";
+import { localDateKey } from "../lib/timelineDay";
+import SensitiveText from "../components/shared/SensitiveText";
+import { actionItemMarkId } from "../hooks/useSensitiveMarks";
 
 const PRIORITY_COLORS_CAL: Record<string, string> = {
   Critical: "bg-red-50 text-red-700",
@@ -315,7 +310,7 @@ interface EventDetailPanelProps {
   onClose: () => void;
   onCollapse: () => void;
   linkedAccount?: { accountName: string; accountId: number } | null;
-  onDropAccount?: (accountId: number, accountName: string) => void;
+  onDropAccount?: (accountId: number, accountName: string, source?: AccountSource) => void;
   onUnlink?: () => void;
   onRemove?: () => void;
   onDelete?: () => void;
@@ -485,11 +480,14 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
   const [newArtifactName, setNewArtifactName] = useState("");
   const [newArtifactUrl, setNewArtifactUrl] = useState("");
   const [savingArtifact, setSavingArtifact] = useState(false);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
 
   useEffect(() => {
     setAvailableArtifacts([]);
-    if (!linkedAccount) return;
-    accountsApi.listArtifacts(linkedAccount.accountId)
+    // `linkedAccount.accountId` may be an AirtableAccount pk; artifacts belong to the Django account.
+    const djangoId = linkedAccount ? resolveAccountId?.(linkedAccount.accountName) ?? null : null;
+    if (!djangoId) return;
+    accountsApi.listArtifacts(djangoId)
       .then((res) => setAvailableArtifacts(Array.isArray(res.data) ? res.data : []))
       .catch(() => {});
   }, [linkedAccount]);
@@ -503,9 +501,12 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
 
   const handleCreateEventArtifact = async () => {
     if (!linkedAccount || !onUpdateEvent || !newArtifactName.trim() || !newArtifactUrl.trim()) return;
+    const djangoId = resolveAccountId?.(linkedAccount.accountName) ?? null;
+    if (!djangoId) { setArtifactError(ACCOUNT_NOT_RESOLVED_MESSAGE); return; }
+    setArtifactError(null);
     setSavingArtifact(true);
     try {
-      const res = await accountsApi.addArtifactLink(linkedAccount.accountId, newArtifactName.trim(), newArtifactUrl.trim());
+      const res = await accountsApi.addArtifactLink(djangoId, newArtifactName.trim(), newArtifactUrl.trim());
       const created = res.data;
       setAvailableArtifacts((prev) => [...prev, created]);
       await onUpdateEvent({ artifact_ids: [...(event.artifact_ids ?? []), created.id] }).catch(() => {});
@@ -570,7 +571,7 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
   }, [event.google_event_id, event.start_datetime, event.title]);
   const cleanDescription = event.description
     ? DOMPurify.sanitize(event.description, {
-        ADD_ATTR: ["target"],
+        ADD_ATTR: ["target"], FORBID_TAGS: ["style", "form"],
         FORCE_BODY: true,
       })
     : "";
@@ -606,9 +607,10 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
         if (accountId) {
           delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
           if (isScheduledActionItem && onUpdateActionItem) {
-            onUpdateActionItem({ account: accountId, account_name: accountName });
+            const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
+            onUpdateActionItem(actionItemAccountPayload({ id: accountId, name: accountName, source: dragSource }));
           } else if (onDropAccount) {
-            onDropAccount(accountId, accountName);
+            onDropAccount(accountId, accountName, (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined);
           }
         }
       }}
@@ -619,7 +621,7 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
         style={{ backgroundColor: headerColor }}
       >
         <div className="flex flex-col gap-0.5 pr-2 flex-1 min-w-0">
-          <h3 className="text-sm font-semibold text-white break-words">{event.title}</h3>
+          <h3 className="text-sm font-semibold text-white break-words"><SensitiveText resourceType="calendar_event" resourceId={event.id} field="title" text={event.title} /></h3>
           {isWorkSession && (
             <span className="text-[10px] font-medium text-white/80 uppercase tracking-wide">Work Session · Local only</span>
           )}
@@ -972,6 +974,7 @@ function EventDetailPanel({ event, onClose, onCollapse, linkedAccount, onDropAcc
                     onChange={(e) => setNewArtifactUrl(e.target.value)}
                     className="w-full text-xs border border-gray-200 rounded px-2 py-1"
                   />
+                  {artifactError && <p role="alert" className="text-xs text-red-600">{artifactError}</p>}
                   <div className="flex gap-2">
                     <button
                       type="button"
@@ -1216,6 +1219,24 @@ function readLoggedDates(): Set<string> {
   return keys;
 }
 
+/**
+ * Per-item "logged" keys written by Log Time (`<local day>::e::<event id>` / `<local day>::i::<airtable id>`),
+ * across every account's panel. Keys carry a date and a record id, so accounts cannot collide.
+ */
+function readLoggedItems(): Set<string> {
+  const keys = new Set<string>();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const lsKey = localStorage.key(i);
+      if (!lsKey?.startsWith("logtime::") || !lsKey.endsWith("::loggedItems")) continue;
+      const raw = localStorage.getItem(lsKey);
+      if (!raw) continue;
+      for (const k of JSON.parse(raw) as string[]) keys.add(k);
+    }
+  } catch { /* best effort */ }
+  return keys;
+}
+
 function stageItemActive(airtableId: string) {
   try {
     const zones: Record<string, string> = JSON.parse(localStorage.getItem(ACTION_ITEM_ZONES_KEY) ?? "{}");
@@ -1248,791 +1269,6 @@ interface ScheduledReminder { reminderId: number; title: string; start: string; 
 
 function readScheduledReminders(): ScheduledReminder[] {
   try { return JSON.parse(localStorage.getItem(SCHEDULED_REMINDERS_KEY) ?? "[]"); } catch { return []; }
-}
-
-type CalCreateForm = {
-  task: string;
-  task_details: string;
-  priority: AirtableActionItem["priority"];
-  status: AirtableActionItem["status"];
-  due_date: string;
-  account_name: string;
-  estimated_time: number;
-  time_spent: number;
-  prep_time: number;
-  slack_thread_url: string;
-  assignee_name: string;
-};
-
-const BLANK_FORM: CalCreateForm = {
-  task: "", task_details: "",
-  priority: "Medium", status: "Open",
-  due_date: "", account_name: "",
-  estimated_time: 0, time_spent: 0, prep_time: 0,
-  slack_thread_url: "", assignee_name: "",
-};
-
-// ── Pill helpers (self-contained, matching ActionItemsPage style) ─────────────
-
-function CalPillSelect<T extends string>({ value, options, colorMap, placeholder, onChange, format }: {
-  value: T | undefined; options: readonly T[]; colorMap: Record<string, string>; placeholder: string;
-  onChange: (v: T) => void;
-  /** Display-only text for a value (e.g. status names); the option VALUE stays canonical. */
-  format?: (v: string) => string;
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLSelectElement>(null);
-  useEffect(() => { if (open) ref.current?.focus(); }, [open]);
-  const cls = value ? colorMap[value] ?? "bg-gray-100 text-[var(--twilio-navy)]" : "bg-gray-100 text-[var(--twilio-gray-60)]";
-  if (open) return (
-    <select ref={ref} value={value ?? ""} onChange={(e) => { onChange(e.target.value as T); setOpen(false); }}
-      onBlur={() => setOpen(false)} onClick={(e) => e.stopPropagation()}
-      className="rounded-full border border-indigo-400 bg-white px-2.5 py-0.5 text-[12px] font-semibold focus:outline-none cursor-pointer"
-    >{options.map((o) => <option key={o} value={o}>{format ? format(o) : o}</option>)}</select>
-  );
-  return (
-    <button type="button" onClick={(e) => { e.stopPropagation(); setOpen(true); }}
-      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-semibold cursor-pointer hover:opacity-75 transition-opacity ${cls}`}
-    >{value != null ? (format ? format(value) : value) : placeholder}<svg viewBox="0 0 8 5" fill="currentColor" className="w-1.5 h-1.5 opacity-50"><path d="M0 0l4 5 4-5z"/></svg></button>
-  );
-}
-
-function CalPillNumber({ value, label, onChange }: { value: number; label: string; onChange: (v: number) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (open) { ref.current?.focus(); ref.current?.select(); } }, [open]);
-  const mins = value > 0 ? Math.round(value / 60) : null;
-  if (open) return (
-    <input ref={ref} type="number" min={0} defaultValue={mins ?? ""}
-      onBlur={(e) => { onChange(e.target.value !== "" ? Number(e.target.value) * 60 : 0); setOpen(false); }}
-      onClick={(e) => e.stopPropagation()}
-      className="w-16 rounded-full border border-indigo-400 bg-white px-2.5 py-0.5 text-[12px] font-semibold focus:outline-none" placeholder="0"
-    />
-  );
-  return (
-    <button type="button" onClick={(e) => { e.stopPropagation(); setOpen(true); }}
-      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-semibold bg-gray-100 text-[var(--twilio-navy)] hover:opacity-75 transition-opacity cursor-pointer"
-    >{mins != null ? `${mins}m` : label}</button>
-  );
-}
-
-function CalPillDate({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (open) ref.current?.focus(); }, [open]);
-  const label = value ? new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "Due date";
-  if (open) return (
-    <input ref={ref} type="date" defaultValue={value || ""}
-      onBlur={(e) => { onChange(e.target.value); setOpen(false); }}
-      onClick={(e) => e.stopPropagation()}
-      className="rounded-full border border-indigo-400 bg-white px-2.5 py-0.5 text-[12px] font-semibold focus:outline-none"
-    />
-  );
-  return (
-    <button type="button" onClick={(e) => { e.stopPropagation(); setOpen(true); }}
-      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-semibold hover:opacity-75 transition-opacity cursor-pointer ${value ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200" : "bg-gray-100 text-[var(--twilio-gray-60)]"}`}
-    >
-      {value && <svg viewBox="0 0 12 12" fill="currentColor" className="w-2.5 h-2.5 opacity-70"><path d="M4 0a1 1 0 011 1h2a1 1 0 112 0h1a2 2 0 012 2v7a2 2 0 01-2 2H2a2 2 0 01-2-2V3a2 2 0 012-2h1a1 1 0 011-1zM2 5v5h8V5H2z"/></svg>}
-      {label}
-    </button>
-  );
-}
-
-function CalPillUrl({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [open, setOpen] = useState(false);
-  if (open) {
-    return <UrlPillInput value={value} onCommit={(v) => { onChange(v); setOpen(false); }} onCancel={() => setOpen(false)} />;
-  }
-  return (
-    <button type="button" onClick={(e) => { e.stopPropagation(); setOpen(true); }}
-      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-semibold hover:opacity-75 transition-opacity cursor-pointer ${value ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200" : "bg-gray-100 text-[var(--twilio-gray-60)]"}`}
-    >
-      <svg viewBox="0 0 16 16" fill="currentColor" className="w-2.5 h-2.5"><path d="M6 2a2 2 0 00-2 2v5a2 2 0 002 2h1v2l2.5-2.5A1 1 0 0110 10h2a2 2 0 002-2V4a2 2 0 00-2-2H6z"/></svg>
-      {value ? "Slack ↗" : "Slack"}
-    </button>
-  );
-}
-
-function OccurrencesList({ airtableId }: { airtableId: string }) {
-  const occurrences = useScheduledOccurrences(airtableId);
-  if (occurrences.length === 0) return null;
-  return (
-    <div className="mt-1 pt-1.5 border-t border-gray-200/70">
-      <p className="text-[10px] font-semibold text-indigo-500 uppercase tracking-wide mb-0.5">On calendar</p>
-      <div className="flex flex-col gap-0.5">
-        {occurrences.map((o) => (
-          <span key={o.start} className="text-[10px] text-indigo-600">
-            {new Date(o.start).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function ActionItemCard_Cal({ item, onDragStart, onDelete, onReminderToggle, onOpenModal, onAccountDrop, accent }: {
-  item: AirtableActionItem;
-  onDragStart: (e: React.DragEvent) => void;
-  onDelete: () => void;
-  onReminderToggle: () => void;
-  onOpenModal: (item: AirtableActionItem) => void;
-  onAccountDrop: (accountId: number, accountName: string) => void;
-  /** The user's action-item color — the same one the grid paints scheduled items with. */
-  accent: string;
-}) {
-  const { label: statusLabel } = useStatusLabels();
-  const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
-  const { isPinned, toggle: toggleFocusPin } = useFocusPins();
-
-  // Never pin a local-* blank — promoteBlankItem discards that id for a real recXXX.
-  const canPin = !item.airtable_id.startsWith("local-");
-  const isPinnedToFocus = canPin && isPinned(item.airtable_id);
-
-  const hasReminder = !!item.reminder_due_at;
-  const [isAccountDropTarget, setIsAccountDropTarget] = useState(false);
-
-  // ── Collapsed view — the only view. Editing fields opens the shared ActionItemModal. ──
-  return (
-    <>
-    <div
-      draggable
-      onDragStart={onDragStart}
-      onClick={() => onOpenModal(item)}
-      onContextMenu={(e) => {
-        if (!canPin) return;
-        e.preventDefault();
-        e.stopPropagation();
-        setCtxPos({ x: e.clientX, y: e.clientY });
-      }}
-      onDragOver={(e) => {
-        const w = window as unknown as Record<string, string>;
-        if (w[CALENDAR_DRAG_ACCOUNT_KEY]) { e.preventDefault(); setIsAccountDropTarget(true); }
-      }}
-      onDragLeave={() => setIsAccountDropTarget(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setIsAccountDropTarget(false);
-        const w = window as unknown as Record<string, string>;
-        const accountId = Number(w[CALENDAR_DRAG_ACCOUNT_KEY]);
-        const accountName = w[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`] || "";
-        if (accountId) {
-          delete w[CALENDAR_DRAG_ACCOUNT_KEY];
-          delete w[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`];
-          onAccountDrop(accountId, accountName);
-        }
-      }}
-      className="rounded-lg select-none cursor-pointer group"
-      data-accent={accent}
-      style={{
-        position: "relative",
-        background: tint(accent, SURFACE_TINT),
-        borderLeft: `3px solid ${accent}`,
-        padding: "8px 10px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 5,
-        boxShadow: isAccountDropTarget ? "0 0 0 2px #6366f1" : "0 1px 3px rgba(0,0,0,0.08)",
-        outline: isAccountDropTarget ? "2px solid #6366f1" : "none",
-        borderRadius: 8,
-      }}
-    >
-      {isPinnedToFocus && <FocusPinBadge />}
-      {/* Row 1: badges + actions */}
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap ${PRIORITY_COLORS_CAL[item.priority] ?? "bg-gray-100 text-gray-600"}`}>{item.priority}</span>
-        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap ${STATUS_COLORS_CAL[item.status] ?? "bg-gray-100 text-gray-700"}`}>{statusLabel(item.status)}</span>
-        {item.due_date && (
-          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap bg-amber-50 text-amber-700">
-            {new Date(item.due_date).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
-          </span>
-        )}
-        <div className="ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-          <button
-            onClick={(e) => { e.stopPropagation(); onReminderToggle(); }}
-            title={hasReminder ? `Reminder: ${new Date(item.reminder_due_at!).toLocaleString()}` : "Set reminder"}
-            className="rounded p-0.5 hover:bg-gray-200 transition-colors"
-            style={{ color: hasReminder ? "#f59e0b" : "var(--text-gray-400)" }}
-          >
-            <svg viewBox="0 0 16 16" width="12" height="12" fill={hasReminder ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.5">
-              <path strokeLinecap="round" d="M8 1a5 5 0 00-5 5v2.5L1.5 10h13L13 8.5V6a5 5 0 00-5-5z"/>
-              <path strokeLinecap="round" d="M6.5 13a1.5 1.5 0 003 0"/>
-            </svg>
-          </button>
-          <button
-            onClick={(e) => { e.stopPropagation(); onDelete(); }}
-            title="Remove"
-            className="rounded p-0.5 hover:bg-red-100 transition-colors text-gray-400 hover:text-red-500"
-          >
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-              <path d="M3 3l10 10M13 3L3 13"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      {/* Row 2: task title */}
-      <p className="text-[13px] font-medium text-[var(--twilio-navy)] leading-snug" style={{ overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const }}>
-        {item.task || <span className="italic opacity-40">Untitled</span>}
-      </p>
-
-      {/* Row 3: details + meta */}
-      {(item.task_details || item.assignee_name || item.account_name || item.estimated_time) ? (
-        <div className="flex flex-col gap-0.5">
-          {item.task_details && (
-            <p className="text-[11px] text-[var(--twilio-navy)] opacity-60 leading-snug" style={{ overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const }}>
-              {htmlToPreviewText(item.task_details)}
-            </p>
-          )}
-          <div className="flex gap-2 flex-wrap">
-            {item.account_name && <span className="text-[10px] text-[var(--twilio-gray-60)]">{item.account_name}</span>}
-            {item.assignee_name && <span className="text-[10px] text-[var(--twilio-gray-60)]">{item.assignee_name}</span>}
-            {item.estimated_time ? <span className="text-[10px] text-[var(--twilio-gray-60)]">{item.estimated_time}m est.</span> : null}
-          </div>
-        </div>
-      ) : null}
-
-      <OccurrencesList airtableId={item.airtable_id} />
-    </div>
-    {ctxPos && (
-      <ContextMenu
-        x={ctxPos.x}
-        y={ctxPos.y}
-        items={[focusPinMenuItem(isPinnedToFocus, () => toggleFocusPin(item.airtable_id))]}
-        onClose={() => setCtxPos(null)}
-      />
-    )}
-    </>
-  );
-}
-
-function ActionItemsSidebar({ expandItemId, colors, accountFilter = null }: {
-  onDropToast?: (msg: string, type: "success" | "warn") => void;
-  expandItemId?: string | null;
-  colors: ColorResolver;
-  /** Account selected in the open Accounts sidebar — narrows the list to its items. */
-  accountFilter?: string | null;
-}) {
-  // The sidebar paints itself in the same colors the grid uses, so a card and the
-  // block it becomes when dragged onto the calendar always match.
-  const accent = colors.colorFor("action_item");
-  const reminderAccent = colors.colorFor("reminder");
-  const currentUser = useCurrentUser();
-  const { status: statusOptions } = useActionItemFieldOptions();
-  const { label: statusLabel } = useStatusLabels();
-  const [items, setItems] = useState<AirtableActionItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [modalItem, setModalItem] = useState<AirtableActionItem | null>(null);
-
-  // A pushed-in expandItemId opens the shared modal for that item, once it has loaded.
-  useEffect(() => {
-    if (!expandItemId) return;
-    const match = items.find((i) => i.airtable_id === expandItemId);
-    if (match) setModalItem(match);
-  }, [expandItemId, items]);
-  // Where each card sits — the first three sections are positional state, not status.
-  const { trackingIds, stagedIds } = useActionItemZoneSets();
-  const { pinnedIds } = useFocusPins();
-  const [selectedFlags, setSelectedFlags] = useState<Set<SidebarGroupKey>>(() => new Set());
-
-  // Create form state
-  const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({ ...BLANK_FORM });
-  const [saving, setSaving] = useState(false);
-
-  // Reminder popover state
-  const [reminderItemId, setReminderItemId] = useState<string | null>(null);
-  const [reminderDate, setReminderDate] = useState("");
-  const [reminderTime, setReminderTime] = useState("09:00");
-  const [reminderSaving, setReminderSaving] = useState(false);
-
-  // Airtable accounts and team members for the create form
-  const [accounts, setAccounts] = useState<AirtableAccount[]>([]);
-  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
-
-  const fetchItems = () =>
-    airtableApi
-      // Exactly what the sidebar shows. The old filter listed Blocked/Backlogged and then
-      // discarded them client-side, plus a "Complete" status that does not exist in the model
-      // (Open / In Progress / Done / Blocked / Backlogged) and so matched nothing. Done joined
-      // the list for the Done section — rendering is bounded to the last DONE_WINDOW_DAYS, the
-      // fetch is not (the endpoint is unpaginated).
-      .listActionItems({ status: "Open,In Progress,Done" })
-      .then(({ data }) => {
-        const all = data ?? [];
-        // Computed before the keep-filter, so pruning below sees every live record.
-        const liveIds = new Set(all.map((i: AirtableActionItem) => i.airtable_id));
-        setItems(all.filter((i: AirtableActionItem) =>
-          i.status === "Open" || i.status === "In Progress" || (i.status === "Done" && isRecentlyDone(i))
-        ));
-        // Prune stale activeTimers
-        try {
-          const timers: Record<string, unknown> = JSON.parse(localStorage.getItem("activeTimers") ?? "{}");
-          const pruned = Object.fromEntries(Object.entries(timers).filter(([id]) => liveIds.has(id)));
-          if (Object.keys(pruned).length !== Object.keys(timers).length) {
-            localStorage.setItem("activeTimers", JSON.stringify(pruned));
-            window.dispatchEvent(new StorageEvent("storage", { key: "activeTimers", newValue: JSON.stringify(pruned) }));
-          }
-        } catch { /* best effort */ }
-        // Deliberately NOT pruning `scheduledActionItems` here — this was a second copy of the
-        // page-level prune removed above, and it caused the same loss. `liveIds` comes from a
-        // status-filtered fetch, so an action item the user marked Done fell out of it and every
-        // calendar block for that item was deleted. It also ran *before* the legacy migration,
-        // wiping the entries the migration exists to rescue.
-        //
-        // Schedulings are database rows now; deleting a genuinely-removed action item still
-        // cleans up its blocks through `handleDelete` below.
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false));
-
-  useEffect(() => {
-    void fetchItems();
-    airtableApi.listAccounts({ page_size: "500" }).then(({ data }) => setAccounts(data.results)).catch(() => {});
-    teamApi.listMembers().then(({ data }) => setTeamMembers(data.results)).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    function onStorage(e: StorageEvent) {
-      // Zone changes are handled by useActionItemZoneSets, which owns that key's listener.
-      if (e.key === "actionItemsUpdated") void fetchItems();
-    }
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
-  function handleDragStart(e: React.DragEvent, item: AirtableActionItem) {
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", item.airtable_id);
-    const w = window as unknown as Record<string, string>;
-    w[CALENDAR_DRAG_KEY] = item.airtable_id;
-    w[`${CALENDAR_DRAG_KEY}_task`] = item.task;
-    w[`${CALENDAR_DRAG_KEY}_account`] = item.account_name ?? "";
-    w[`${CALENDAR_DRAG_KEY}_est`] = String(item.estimated_time ?? 0);
-    (e.currentTarget as HTMLElement).setAttribute(
-      "data-event",
-      JSON.stringify({
-        title: item.task,
-        duration: "00:15",
-        backgroundColor: accent,
-        borderColor: accent,
-        extendedProps: { airtableId: item.airtable_id, accountName: item.account_name ?? "" },
-      })
-    );
-  }
-
-  async function handleDelete(item: AirtableActionItem) {
-    setItems((prev) => prev.filter((i) => i.airtable_id !== item.airtable_id));
-    // Remove any legacy localStorage occurrences for this item.
-    const pruned = readScheduledItems().filter((s) => s.airtableId !== item.airtable_id);
-    localStorage.setItem(SCHEDULED_ITEMS_KEY, JSON.stringify(pruned));
-    window.dispatchEvent(new StorageEvent("storage", { key: SCHEDULED_ITEMS_KEY, newValue: JSON.stringify(pruned) }));
-    try {
-      await airtableApi.deleteActionItem(item.id);
-      // Also delete the calendar rows for it. `agentpm_airtable_id` is a CharField, not a
-      // foreign key, so nothing cascades server-side — without this, deleting an action item
-      // leaves its scheduled blocks on the calendar pointing at a record that is gone.
-      //
-      // Deliberately only on an explicit delete: a *status* change (including Done) must never
-      // remove the record of when the work was scheduled. Conflating the two is what erased
-      // blocks before.
-      try {
-        const { data: rows } = await schedulerApi.listEvents({ agentpm_airtable_id: item.airtable_id });
-        await Promise.all(
-          rows
-            .filter((e) => e.calendar_id === "work_tracking")
-            .map((e) => schedulerApi.deleteEvent(e.id).catch(() => {})),
-        );
-      } catch { /* best effort — the action item is already gone */ }
-      window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-      window.dispatchEvent(new StorageEvent("storage", { key: "calendarUpdated", newValue: "1" }));
-    } catch {
-      setItems((prev) => [...prev, item]);
-    }
-  }
-
-  async function handleSetReminder(item: AirtableActionItem) {
-    if (!reminderDate) return;
-    setReminderSaving(true);
-    try {
-      const due_at = fromLocalDatetimeValue(`${reminderDate}T${reminderTime}`);
-      const { data } = await airtableApi.setActionItemReminder(item.id, { due_at });
-      setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? data : i));
-      setReminderItemId(null);
-      const reminderLabel = new Date(due_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-      addLog({
-        category: "action_item",
-        message: `Reminder linked to "${item.task || "Untitled"}" — ${reminderLabel}`,
-        links: [{ label: "View calendar", path: "/calendar" }],
-        resource: { type: "action_item", id: item.airtable_id },
-      });
-    } finally {
-      setReminderSaving(false);
-    }
-  }
-
-  async function handleClearReminder(item: AirtableActionItem) {
-    try {
-      const { data } = await airtableApi.clearActionItemReminder(item.id);
-      setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? data : i));
-      window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-      addLog({
-        category: "action_item",
-        message: `Reminder cleared from "${item.task || "Untitled"}"`,
-        links: [{ label: "View calendar", path: "/calendar" }],
-        resource: { type: "action_item", id: item.airtable_id },
-      });
-    } catch { /* best effort */ }
-    setReminderItemId(null);
-  }
-
-  async function handleCreate() {
-    if (!form.task.trim()) return;
-    setSaving(true);
-    try {
-      const acct = accounts.find((a) => a.name === form.account_name);
-      const member = teamMembers.find((m) => m.full_name === form.assignee_name);
-      const resolvedAssigneeName = member?.full_name ?? (form.assignee_name || currentUser?.display_name || "");
-      const resolvedAssigneeId = member ? String(member.id) : (form.assignee_name ? "" : currentUser?.airtable_collaborator_id || "");
-      const { data } = await airtableApi.createActionItem({
-        task: form.task.trim(),
-        task_details: form.task_details.trim(),
-        priority: form.priority,
-        status: form.status,
-        due_date: form.due_date || null,
-        account: acct?.id ?? null,
-        account_name: form.account_name || null,
-        estimated_time: form.estimated_time || 0,
-        time_spent: form.time_spent || 0,
-        prep_time: form.prep_time || 0,
-        slack_thread_url: form.slack_thread_url || "",
-        assignee_name: resolvedAssigneeName,
-        assignee_airtable_id: resolvedAssigneeId,
-      });
-      setItems((prev) => [data, ...prev]);
-      setForm({ ...BLANK_FORM });
-      setCreating(false);
-      window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  const [filterTerm, setFilterTerm] = useState("");
-  // Same case-insensitive match the backend's ?account_name= uses ("Admin" vs "ADMIN").
-  const accountKey = accountFilter?.trim().toLowerCase() || null;
-  const accountScoped = accountKey
-    ? items.filter((i) => (i.account_name ?? "").trim().toLowerCase() === accountKey)
-    : items;
-  const textMatched = filterTerm.trim()
-    ? accountScoped.filter((i) => {
-        const q = filterTerm.toLowerCase();
-        return (
-          i.task?.toLowerCase().includes(q) ||
-          i.task_details?.toLowerCase().includes(q) ||
-          i.account_name?.toLowerCase().includes(q) ||
-          i.assignee_name?.toLowerCase().includes(q)
-        );
-      })
-    : accountScoped;
-
-  // Text box and flag chips compose: a card must satisfy both.
-  const { prefs: statusPrefs } = useStatusLabels();
-  const { sortDirection: colSortDirection, toggleSort: toggleColSort, applySort: applyColSort } = useColumnSort();
-  const groups = groupActionItems(textMatched, { trackingIds, stagedIds, pinnedIds, selectedFlags });
-  const visibleCount = groups.reduce((n, g) => n + g.items.length, 0);
-  const isNarrowed = !!filterTerm.trim() || selectedFlags.size > 0 || !!accountKey;
-
-  function toggleFlag(key: SidebarGroupKey) {
-    setSelectedFlags((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key); else next.add(key);
-      return next;
-    });
-  }
-
-  return (
-    <div className="flex flex-col h-full overflow-hidden">
-      {/* Filter input */}
-      <div className="px-3 pt-2 pb-1 shrink-0">
-        <div className="relative">
-          <svg viewBox="0 0 16 16" className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 text-gray-400 pointer-events-none" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-            <circle cx="6.5" cy="6.5" r="4"/>
-            <line x1="10" y1="10" x2="13.5" y2="13.5"/>
-          </svg>
-          <input
-            type="text"
-            value={filterTerm}
-            onChange={(e) => setFilterTerm(e.target.value)}
-            placeholder="Filter…"
-            className="w-full pl-6 pr-6 py-1.5 text-[11px] rounded-md border border-gray-200 bg-gray-50 text-[var(--twilio-navy)] placeholder-gray-400 focus:outline-none focus:border-indigo-400 focus:bg-white transition-colors"
-          />
-          {filterTerm && (
-            <button
-              onClick={() => setFilterTerm("")}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition-colors leading-none"
-            >
-              ✕
-            </button>
-          )}
-        </div>
-        <div className="pt-1.5">
-          <SidebarFilterFlags
-            selected={selectedFlags}
-            onToggle={toggleFlag}
-            onClear={() => setSelectedFlags(new Set())}
-            accent={accent}
-          />
-        </div>
-        {accountKey && (
-          <p data-testid="sidebar-account-filter" className="pt-1.5 text-[11px] text-[var(--twilio-gray-60)] truncate">
-            Showing <span className="font-semibold text-[var(--twilio-navy)]">{accountFilter}</span> only
-          </p>
-        )}
-      </div>
-
-      <div className="flex-1 overflow-y-auto px-3 py-2 space-y-2">
-        {loading ? (
-          <p className="text-sm text-[var(--twilio-gray-60)] py-2">Loading…</p>
-        ) : visibleCount === 0 && !creating ? (
-          <p className="text-sm text-[var(--twilio-gray-60)] py-2">
-            {isNarrowed ? "No matches." : "No open action items."}
-          </p>
-        ) : (
-          groups.map((group) => (
-          <div key={group.key} className="space-y-2">
-            {/* Section header — the same micro-header vocabulary the card's "On calendar"
-                label uses, so it reads as part of the sidebar rather than a new surface. */}
-            <p data-section={group.key} className="text-[9px] font-semibold uppercase tracking-wide text-[var(--twilio-gray-60)] flex items-center gap-1">
-              <span>{group.key === "done" ? `${sidebarGroupLabel(group.key, group.label, statusPrefs)} · last ${DONE_WINDOW_DAYS} days` : sidebarGroupLabel(group.key, group.label, statusPrefs)}</span>
-              <span className="opacity-60">{group.items.length}</span>
-              {SIDEBAR_SECTION_STATUS[group.key] && (
-                <ColumnSortButton status={SIDEBAR_SECTION_STATUS[group.key]!} direction={colSortDirection(SIDEBAR_SECTION_STATUS[group.key]!)} onToggle={toggleColSort} className="ml-auto" />
-              )}
-            </p>
-            {(SIDEBAR_SECTION_STATUS[group.key] ? applyColSort(group.items, SIDEBAR_SECTION_STATUS[group.key]!) : group.items).map((item) => {
-            const isStaged = stagedIds.has(item.airtable_id);
-            return (
-              <div key={item.airtable_id} className="relative">
-                {isStaged && (
-                  <span className="absolute -top-1 -right-1 z-10 text-[9px] font-bold bg-blue-500 text-white px-1.5 py-0.5 rounded-full">Staged</span>
-                )}
-                <ActionItemCard_Cal
-                  item={item}
-                  accent={accent}
-                  onDragStart={(e) => handleDragStart(e, item)}
-                  onDelete={() => handleDelete(item)}
-                  onOpenModal={(item) => setModalItem(item)}
-                  onAccountDrop={(accountId, accountName) => {
-                    setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? { ...i, account: accountId, account_name: accountName } : i));
-                    airtableApi.updateActionItemFields(item.airtable_id, { account: accountId, account_name: accountName }).catch(() => {
-                      setItems((prev) => prev.map((i) => i.airtable_id === item.airtable_id ? item : i));
-                    });
-                    window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-                  }}
-                  onReminderToggle={() => {
-                    if (reminderItemId === item.airtable_id) {
-                      setReminderItemId(null);
-                    } else {
-                      setReminderItemId(item.airtable_id);
-                      setReminderDate(item.reminder_due_at ? instantDayKey(item.reminder_due_at) : localDateKey(new Date()));
-                      setReminderTime(item.reminder_due_at ? item.reminder_due_at.slice(11, 16) : "09:00");
-                    }
-                  }}
-                />
-                {/* Reminder popover */}
-                {reminderItemId === item.airtable_id && (
-                  <div
-                    className="mt-1 rounded-lg p-2.5 flex flex-col gap-2"
-                    style={{ background: tint(reminderAccent, SURFACE_TINT), border: `1px solid ${tint(reminderAccent, 0.55)}` }}
-                  >
-                    <p className="text-[11px] font-semibold" style={{ color: darken(reminderAccent, 0.45) }}>{item.reminder_due_at ? "Edit Reminder" : "Set Reminder"}</p>
-                    <div className="flex gap-1.5">
-                      <input type="date" value={reminderDate} onChange={(e) => setReminderDate(e.target.value)}
-                        className="flex-1 text-[11px] rounded px-1.5 py-1 focus:outline-none"
-                        style={{ background: "var(--surface-card)", border: `1px solid ${tint(reminderAccent, 0.55)}` }}
-                      />
-                      <input type="time" value={reminderTime} onChange={(e) => setReminderTime(e.target.value)}
-                        className="w-20 text-[11px] rounded px-1.5 py-1 focus:outline-none"
-                        style={{ background: "var(--surface-card)", border: `1px solid ${tint(reminderAccent, 0.55)}` }}
-                      />
-                    </div>
-                    <div className="flex gap-1.5">
-                      <button
-                        onClick={() => void handleSetReminder(item)}
-                        disabled={reminderSaving || !reminderDate}
-                        className="flex-1 text-[11px] font-semibold py-1 rounded-md transition-colors disabled:opacity-40"
-                        style={{ background: reminderAccent, color: readableTextColor(reminderAccent) }}
-                      >{reminderSaving ? "…" : "Set"}</button>
-                      <button
-                        onClick={() => void handleClearReminder(item)}
-                        className="text-[11px] font-semibold px-2 py-1 rounded-md transition-colors disabled:opacity-30"
-                        style={{ border: `1px solid ${tint(reminderAccent, 0.55)}`, color: darken(reminderAccent, 0.35) }}
-                        disabled={!item.reminder_due_at}
-                      >Clear</button>
-                      <button onClick={() => setReminderItemId(null)} className="text-[11px] px-2 py-1 rounded-md border border-gray-200 text-gray-500 hover:bg-gray-100 transition-colors">✕</button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-            })}
-          </div>
-          ))
-        )}
-      </div>
-
-      {/* Create card — pinned at bottom */}
-      {creating && (
-        <div className="shrink-0 border-t border-gray-100">
-          <div className="rounded-xl flex flex-col overflow-hidden m-3" style={{ background: tint(accent, SURFACE_TINT), border: `1px solid ${tint(accent, 0.55)}` }}>
-            {/* Task title */}
-            <div className="px-4 pt-3 pb-2">
-              <input
-                autoFocus
-                value={form.task}
-                onChange={(e) => setForm((f) => ({ ...f, task: e.target.value }))}
-                placeholder="Name or short description"
-                className="w-full text-xs font-semibold text-[var(--twilio-navy)] bg-transparent border-b focus:outline-none pb-1 placeholder:text-[var(--twilio-gray-60)] placeholder:font-normal"
-                style={{ borderBottomColor: tint(accent, 0.45) }}
-              />
-            </div>
-
-            {/* Badge row */}
-            <div className="px-4 pb-2 flex items-center gap-1.5 flex-wrap">
-              <CalPillSelect
-                value={form.priority}
-                options={["Critical", "High", "Medium", "Low"] as const}
-                colorMap={PRIORITY_COLORS_CAL}
-                placeholder="Priority"
-                onChange={(v) => setForm((f) => ({ ...f, priority: v }))}
-              />
-              <CalPillSelect
-                value={form.status}
-                options={statusOptions as AirtableActionItem["status"][]}
-                format={statusLabel}
-                colorMap={STATUS_COLORS_CAL}
-                placeholder="Status"
-                onChange={(v) => setForm((f) => ({ ...f, status: v }))}
-              />
-              {form.account_name && (
-                <span className="text-[11px] text-[var(--twilio-navy)] font-medium truncate">{form.account_name}</span>
-              )}
-            </div>
-
-            {/* Body fields */}
-            <div className="px-4 py-2 flex flex-col gap-2.5">
-              <RichTextMentionEditor
-                value={form.task_details}
-                onChange={(html) => setForm((f) => ({ ...f, task_details: html }))}
-                placeholder="Additional context or notes…"
-                minHeightClassName="min-h-[40px]"
-              />
-
-              {/* Status · Priority · Due date */}
-              <div className="flex flex-wrap gap-1.5 items-center">
-                <CalPillSelect
-                  value={form.status}
-                  options={statusOptions as AirtableActionItem["status"][]}
-                  format={statusLabel}
-                  colorMap={STATUS_COLORS_CAL}
-                  placeholder="Status"
-                  onChange={(v) => setForm((f) => ({ ...f, status: v }))}
-                />
-                <CalPillSelect
-                  value={form.priority}
-                  options={["Critical", "High", "Medium", "Low"] as const}
-                  colorMap={PRIORITY_COLORS_CAL}
-                  placeholder="Priority"
-                  onChange={(v) => setForm((f) => ({ ...f, priority: v }))}
-                />
-                <CalPillDate value={form.due_date} onChange={(v) => setForm((f) => ({ ...f, due_date: v }))} />
-              </div>
-
-              {/* Est · Spent · Prep · Slack */}
-              <div className="flex flex-wrap gap-1.5 items-center">
-                <CalPillNumber value={form.estimated_time} label="Est." onChange={(v) => setForm((f) => ({ ...f, estimated_time: v }))} />
-                <CalPillNumber value={form.time_spent} label="Spent" onChange={(v) => setForm((f) => ({ ...f, time_spent: v }))} />
-                <CalPillNumber value={form.prep_time} label="Prep" onChange={(v) => setForm((f) => ({ ...f, prep_time: v }))} />
-                <CalPillUrl value={form.slack_thread_url} onChange={(v) => setForm((f) => ({ ...f, slack_thread_url: v }))} />
-              </div>
-
-              {/* Account · Assignee */}
-              <div className="flex flex-wrap gap-1.5 items-center">
-                <CalPillSelect
-                  value={(form.account_name || "No account") as string}
-                  options={["No account", ...accounts.map((a) => a.name)] as string[]}
-                  colorMap={{}}
-                  placeholder="Account"
-                  onChange={(v) => setForm((f) => ({ ...f, account_name: v === "No account" ? "" : v }))}
-                />
-                {teamMembers.length > 0 && (
-                  <CalPillSelect
-                    value={(form.assignee_name || "Unassigned") as string}
-                    options={["Unassigned", ...teamMembers.map((m) => m.full_name)] as string[]}
-                    colorMap={{}}
-                    placeholder="Unassigned"
-                    onChange={(v) => setForm((f) => ({ ...f, assignee_name: v === "Unassigned" ? "" : v }))}
-                  />
-                )}
-              </div>
-            </div>
-
-            {/* Footer */}
-            <div className="px-4 py-3 flex items-center justify-between rounded-b-xl">
-              <button
-                onClick={() => { setCreating(false); setForm({ ...BLANK_FORM }); }}
-                className="text-[11px] text-[var(--twilio-gray-60)] hover:text-[var(--twilio-navy)] transition-colors"
-              >Cancel</button>
-              <button
-                onClick={() => void handleCreate()}
-                disabled={saving || !form.task.trim()}
-                className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wide rounded-md disabled:opacity-40 transition-colors"
-                style={{ background: accent, color: readableTextColor(accent) }}
-              >{saving ? "Saving…" : "Save"}</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* New button — pinned at bottom when not creating */}
-      {!creating && (
-        <div className="shrink-0 px-3 pb-3 pt-1 border-t border-gray-100">
-          <button
-            onClick={() => { setCreating(true); setForm({ ...BLANK_FORM }); }}
-            className="w-full text-[11px] font-semibold py-1.5 rounded-lg transition-colors"
-            style={{ background: accent, color: readableTextColor(accent) }}
-          >+ New Action Item</button>
-        </div>
-      )}
-
-      {modalItem && (
-        <ActionItemModal
-          item={modalItem}
-          accountId={accounts.find((a) => a.name === modalItem.account_name)?.id}
-          teamMembers={teamMembers}
-          onClose={() => setModalItem(null)}
-          onUpdated={(updated: AirtableActionItem) => {
-            setItems((prev) => prev.map((i) => i.airtable_id === updated.airtable_id ? updated : i));
-            window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-            setModalItem(null);
-          }}
-          onAutosaved={(updated: AirtableActionItem) => {
-            setItems((prev) => prev.map((i) => i.airtable_id === updated.airtable_id ? updated : i));
-          }}
-          onConverted={() => {
-            setItems((prev) => prev.map((i) => i.airtable_id === modalItem.airtable_id ? { ...i, status: "Done" } as AirtableActionItem : i));
-            window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-            setModalItem(null);
-          }}
-          onDeleted={(id: number) => {
-            setItems((prev) => prev.filter((i) => i.id !== id));
-            window.dispatchEvent(new StorageEvent("storage", { key: "actionItemsUpdated", newValue: "1" }));
-            setModalItem(null);
-          }}
-        />
-      )}
-    </div>
-  );
 }
 
 // ── Reminder card ─────────────────────────────────────────────────────────────
@@ -2631,6 +1867,8 @@ interface LogTimeDayColumnProps {
   onSetDayMarked: (date: string, marked: boolean) => void;
   /** Flip one group's logged state without writing anywhere (used while Salesforce isn't connected). */
   onSetGroupLogged: (groupKey: string, logged: boolean) => void;
+  /** Record (or clear) the individual calendar items / action items of a group, so the grid can mark them. */
+  onSetItemsLogged: (itemKeys: string[], logged: boolean) => void;
   /** Per user. Until it's true there is no Salesforce to write to, so Log is a plain on/off toggle. */
   salesforceConnected: boolean;
 }
@@ -2658,10 +1896,13 @@ function CopyButton({ buildText }: { buildText: () => string }) {
   );
 }
 
+/** Window event: add a calendar item (by CalendarEvent id) to its Log Time day. */
+const ADD_TO_LOG_TIME_EVENT = "logtime-add-calendar-item";
+
 function LogTimeDayColumn({
   date, dayCalEvents, dayItems, itemSeconds, onRemoveRow, projects, assignments,
   timeOverrides, itemAssignments, onOverrideChange, onAddProject, onRemoveProject, onPinItem, onAssignItem, onLogDay, loggedDays,
-  manuallyLogged, onSetDayMarked, onSetGroupLogged, salesforceConnected,
+  manuallyLogged, onSetDayMarked, onSetGroupLogged, onSetItemsLogged, salesforceConnected,
 }: LogTimeDayColumnProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isDragOverProject, setIsDragOverProject] = useState<number | null>(null);
@@ -2679,18 +1920,21 @@ function LogTimeDayColumn({
    * toggles the group's logged mark on and off.
    * The day itself is marked, for the calendar grid, only while every group on it is logged.
    */
-  async function logGroup(groupKey: string, projectSfId: string, minutes: number, description: string) {
+  async function logGroup(groupKey: string, projectSfId: string, minutes: number, description: string, itemKeys: string[]) {
     const groupKeys = hasProjects ? assignments.map((x) => `${date}::${x.project_sf_id}`) : [blankKey];
     const dayDone = (thisLogged: boolean) => groupKeys.every((k) => (k === groupKey ? thisLogged : loggedDays.has(k)));
     if (!salesforceConnected) {
       const next = !loggedDays.has(groupKey);
       onSetGroupLogged(groupKey, next);
+      onSetItemsLogged(itemKeys, next);
       onSetDayMarked(date, next && dayDone(true));
       return;
     }
     setLoggingKey(groupKey);
     try {
       await onLogDay(date, projectSfId, minutes, description);
+      // Every calendar item and action item in this group is now logged, not just the group.
+      onSetItemsLogged(itemKeys, true);
       if (dayDone(true)) onSetDayMarked(date, true);
     } catch {
       // Not marked: the button stays "Log" so it can be retried. Say so, since the
@@ -2743,13 +1987,18 @@ function LogTimeDayColumn({
   }
 
   function handleProjectDrop(e: React.DragEvent, assignmentId: number) {
-    e.preventDefault();
-    e.stopPropagation();
     setIsDragOverProject(null);
     const itemKey = e.dataTransfer.getData("logTimeItemKey");
-    if (itemKey) {
-      onAssignItem(itemKey, assignmentId);
+    if (!itemKey) {
+      // Not an item being moved between this day's projects (a project from the list above,
+      // an action item, a project pill being dragged off): leave the event alone so it reaches
+      // the day column's own drop handler. Swallowing it here made a project dropped on a day
+      // that already had a project block do nothing — it had to hit the empty drop strip.
+      return;
     }
+    e.preventDefault();
+    e.stopPropagation();
+    onAssignItem(itemKey, assignmentId);
   }
 
   function TimeInput({ valueKey, defaultSecs }: { valueKey: string; defaultSecs: number }) {
@@ -2866,7 +2115,7 @@ function LogTimeDayColumn({
       >
         <div className={["rounded-full bg-violet-400 shrink-0 mt-1", compact ? "h-1.5 w-1.5" : "h-2 w-2"].join(" ")} />
         <div className="flex-1 min-w-0">
-          <p className={[compact ? "text-[11px] font-medium" : "text-xs font-medium", "truncate", manuallyLogged ? "line-through text-gray-400" : "text-[var(--twilio-navy)]"].join(" ")}>{item.task}</p>
+          <SensitiveText as="p" className={[compact ? "text-[11px] font-medium" : "text-xs font-medium", "truncate", manuallyLogged ? "line-through text-gray-400" : "text-[var(--twilio-navy)]"].join(" ")} resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} />
           {!compact && item.task_details && <p className="text-[10px] text-gray-400 truncate">{htmlToPreviewText(item.task_details)}</p>}
         </div>
         <TimeInput valueKey={key} defaultSecs={defaultSecs} />
@@ -2882,6 +2131,7 @@ function LogTimeDayColumn({
         isDragOver ? "border-indigo-400 bg-indigo-50 shadow-md" : "border-gray-200 bg-white",
       ].join(" ")}
       style={{ flex: "1 1 0", minWidth: 0 }}
+      data-logtime-day={date}
       onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
@@ -2913,7 +2163,7 @@ function LogTimeDayColumn({
               </span>
               <CopyButton buildText={buildBlankDescription} />
               <button
-                onClick={() => void logGroup(blankKey, BLANK_SF_ID, blankMins, buildBlankDescription())}
+                onClick={() => void logGroup(blankKey, BLANK_SF_ID, blankMins, buildBlankDescription(), [...dayCalEvents.map(eventItemKey), ...dayItems.map(actionItemKey)])}
                 disabled={loggingKey === blankKey || (salesforceConnected && (blankMins === 0 || blankLogged))}
                 className={["shrink-0 rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors border", blankLogged ? LOGGED_BUTTON_CLASS : "bg-white border-emerald-400 text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed"].join(" ")}
               >
@@ -3001,7 +2251,7 @@ function LogTimeDayColumn({
                   <div className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
                   <p className="text-[11px] font-semibold text-emerald-900 break-words min-w-0">{a.project_name}</p>
                   {(a as PanelAssignment).auto && (
-                    <span data-testid="auto-project-badge" title="Added because an action item here belongs to this project on the account page" className="shrink-0 text-[9px] font-semibold uppercase tracking-wide text-emerald-600">auto</span>
+                    <span data-testid="auto-project-badge" title="Added because an item here belongs to this project on the account page" className="shrink-0 text-[9px] font-semibold uppercase tracking-wide text-emerald-600">auto</span>
                   )}
                 </div>
                 <button onClick={() => onRemoveProject(date, a)} className="shrink-0 text-gray-300 hover:text-red-400 transition-colors text-sm leading-none" title="Remove">×</button>
@@ -3028,7 +2278,7 @@ function LogTimeDayColumn({
                   <div key={item.airtable_id} className={["flex items-start gap-2 mx-2 mb-1 rounded px-2 py-1 group", logged ? "bg-white/60 opacity-60" : "bg-white/80"].join(" ")}>
                     <div className="h-1.5 w-1.5 rounded-full bg-violet-400 shrink-0 mt-1" />
                     <div className="flex-1 min-w-0">
-                      <p className={["text-[11px] font-medium truncate", logged ? "line-through text-gray-400" : "text-[var(--twilio-navy)]"].join(" ")}>{item.task}</p>
+                      <SensitiveText as="p" className={["text-[11px] font-medium truncate", logged ? "line-through text-gray-400" : "text-[var(--twilio-navy)]"].join(" ")} resourceType="action_item" resourceId={actionItemMarkId(item)} field="task" text={item.task} />
                     </div>
                     <TimeInput valueKey={ikey} defaultSecs={timeOverrides[ikey] !== undefined ? timeOverrides[ikey] : secsForItem(item)} />
                     {multiProject && <button onClick={() => onAssignItem(ikey, null)} className="opacity-0 group-hover:opacity-100 text-gray-300 hover:text-indigo-400 text-xs leading-none shrink-0 transition-opacity" title="Unassign from project">↩</button>}
@@ -3054,7 +2304,7 @@ function LogTimeDayColumn({
                 </span>
                 <CopyButton buildText={buildProjectDescription} />
                 <button
-                  onClick={() => void logGroup(key, a.project_sf_id, projMins, buildProjectDescription())}
+                  onClick={() => void logGroup(key, a.project_sf_id, projMins, buildProjectDescription(), [...projEvents.map(eventItemKey), ...projItems.map(actionItemKey)])}
                   disabled={loggingKey === key || (salesforceConnected && (projMins === 0 || logged))}
                   className={[
                     "shrink-0 rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors border",
@@ -3119,7 +2369,14 @@ function LogTimePanel({
       .catch(() => {});
   }, []);
   const [assignments, setAssignments] = useState<LogTimeDayAssignment[]>(() => lsGet<LogTimeDayAssignment[]>("pseudoAssignments", []));
-  const [allActionItems, setAllActionItems] = useState<AirtableActionItem[]>([]);
+  // Every action item, for the Log Time rows. The shared hook loads it on mount; switching account
+  // re-reads it (the first run of the effect below is the mount load the hook already did).
+  const { items: allActionItems, refetch: refetchActionItems } = useActionItemList({}, { broadcast: false });
+  const actionItemsLoadedRef = useRef(false);
+  const reloadActionItems = () => {
+    if (!actionItemsLoadedRef.current) { actionItemsLoadedRef.current = true; return; }
+    refetchActionItems();
+  };
   // Own fetch of calendar events for this week so we always have work_tracking records
   // regardless of what week the main calendar is currently displaying.
   const [weekEvents, setWeekEvents] = useState<CalendarEvent[]>(events);
@@ -3129,6 +2386,7 @@ function LogTimePanel({
   // The account's own projects + goals, kept whole: `action_ids` / `goal_ids` are what
   // auto-file an action item under the project it belongs to on the account page.
   const [accountProjects, setAccountProjects] = useState<AccountProject[]>([]);
+  const projectIndex = useMemo(() => buildProjectIndex(accountProjects), [accountProjects]);
   // Rows the user removed ("×"), keyed like timeOverrides. Persisted so a remount, the
   // week totals and Log Week all honour the removal — it used to live in column state.
   const [removedRows, setRemovedRows] = useState<Set<string>>(() => new Set(lsGet<string[]>("removedRows", [])));
@@ -3138,8 +2396,35 @@ function LogTimePanel({
   const [dragProjectId, setDragProjectId] = useState<string | null>(null);
   const [weekLogState, setWeekLogState] = useState<"idle" | "logging" | "done">("idle");
   const [manuallyLoggedDays, setManuallyLoggedDays] = useState<Set<string>>(() => new Set(lsGet<string[]>("manuallyLoggedDays", [])));
+  // The individual rows (calendar items and action items) of every logged group. Persisted so the
+  // calendar grid can mark exactly those items; the grid listens for LOGGED_DATES_EVENT.
+  const [, setLoggedItems] = useState<Set<string>>(() => new Set(lsGet<string[]>("loggedItems", [])));
+  const MAX_LOGGED_ITEM_KEYS = 3000;
+  function setItemsLogged(itemKeys: string[], logged: boolean) {
+    if (itemKeys.length === 0) return;
+    setLoggedItems((prev) => {
+      const next = new Set(prev);
+      for (const k of itemKeys) { if (logged) next.add(k); else next.delete(k); }
+      // Insertion order is age: drop the oldest first so this never grows without bound.
+      const kept = [...next].slice(-MAX_LOGGED_ITEM_KEYS);
+      lsSet("loggedItems", kept);
+      window.dispatchEvent(new StorageEvent("storage", { key: LOGGED_DATES_EVENT }));
+      return new Set(kept);
+    });
+  }
+  /** The row keys of one project's group on one day — what a Log click on that group covers. */
+  function itemKeysForGroup(date: string, a: LogTimeDayAssignment): string[] {
+    const placed = effectiveItemAssignments(date);
+    const multi = isSplitDay(assignmentsForDay(date));
+    const evs = multi ? dayCalEvents(date).filter((e) => placed[`${date}::e::${e.id}`] === a.id) : dayCalEvents(date);
+    const its = multi ? dayActionItems(date).filter((i) => placed[`${date}::i::${i.airtable_id}`] === a.id) : dayActionItems(date);
+    return [...evs.map((e) => `${date}::e::${e.id}`), ...its.map((i) => `${date}::i::${i.airtable_id}`)];
+  }
   const [timeOverrides, setTimeOverrides] = useState<Record<string, number>>(() => lsGet("timeOverrides", {}));
   const [pinnedItems, setPinnedItems] = useState<Record<string, string[]>>(() => lsGet("pinnedItems", {}));
+  // Calendar meetings the user added to a day by hand (date -> event ids), whatever account they carry.
+  const [pinnedEvents, setPinnedEvents] = useState<Record<string, string[]>>(() => lsGet("pinnedEvents", {}));
+  const { reportError: reportLogTimeError } = useAppError();
   const [itemAssignments, setItemAssignments] = useState<Record<string, number>>(() => lsGet("itemAssignments", {}));
 
   const ADMIN_PROJECT_DESCRIPTIONS: Record<string, string> = {
@@ -3183,9 +2468,7 @@ function LogTimePanel({
   useEffect(() => {
     if (accountName.toLowerCase() === "admin") {
       setProjects(ADMIN_DEFAULT_PROJECTS);
-      airtableApi.listActionItems()
-        .then(({ data }) => setAllActionItems(data))
-        .catch(() => {});
+      reloadActionItems();
       return;
     }
     // Fetch SF projects and local account projects in parallel; merge results
@@ -3218,9 +2501,7 @@ function LogTimePanel({
       const sfIds = new Set(sfProjects.map((p) => p.sf_id));
       setProjects([...sfProjects, ...localProjects.filter((p) => !sfIds.has(p.sf_id))]);
     });
-    airtableApi.listActionItems()
-      .then(({ data }) => setAllActionItems(data))
-      .catch(() => {});
+    reloadActionItems();
   }, [accountName]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -3256,8 +2537,23 @@ function LogTimePanel({
       // eventAccountLinks covers in-session links not yet saved to DB
       const link = (e.google_event_id ? eventAccountLinks.get(e.google_event_id) : undefined)
         ?? eventAccountLinks.get(String(e.id));
+      // Added by hand: still has to be a real, attended, timed meeting, but the account no longer matters.
+      if ((pinnedEvents[date] ?? []).includes(String(e.id))) return isLoggableMeeting(e, accountName, accountName);
       return isLoggableMeeting(e, accountName, link?.accountName);
     });
+  }
+
+  /** The account a day's work_tracking block is linked to on the calendar (link, else the event's own). */
+  function blockAccountFor(date: string, airtableId: string): string | null {
+    for (const e of weekEvents) {
+      if (e.calendar_id !== "work_tracking" || e.agentpm_airtable_id !== airtableId) continue;
+      if (localDate(e.start_datetime) !== date) continue;
+      const link = (e.google_event_id ? eventAccountLinks.get(e.google_event_id) : undefined)
+        ?? eventAccountLinks.get(String(e.id));
+      const name = link?.accountName ?? e.account_name;
+      if (name && name.trim()) return name;
+    }
+    return null;
   }
 
   function dayActionItems(date: string): AirtableActionItem[] {
@@ -3279,7 +2575,7 @@ function LogTimePanel({
     // time on this day is not a timesheet row — those were the "0m" rows.
     return allActionItems.filter((i) =>
       allIds.has(i.airtable_id)
-      && itemBelongsToAccount(i, accountName)
+      && (pinned.has(i.airtable_id) || itemBelongsToAccount(i, accountName, blockAccountFor(date, i.airtable_id)))
       && !removedRows.has(`${date}::i::${i.airtable_id}`)
       && itemSecs(date, i) > 0
     );
@@ -3337,13 +2633,22 @@ function LogTimePanel({
     return projects.find((p) => p.sf_id === sfId);
   }
 
-  /** item airtable_id → its account-page project's pill, for this day's items. */
+  /**
+   * Row key (`i::<airtableId>` for an action item, `e::<eventId>` for a meeting / calendar
+   * event) → its account-page project's pill, for the rows listed that day. Only rows the
+   * panel actually lists are categorized (hidden, removed and zero-length rows never get here).
+   */
   function autoProjectsForDay(date: string): Map<string, SalesforceProject> {
     const out = new Map<string, SalesforceProject>();
     for (const item of dayActionItems(date)) {
-      const ap = projectForActionItem(item.airtable_id, accountProjects);
+      const ap = filedProjectForActionItem(item.airtable_id, projectIndex);
       const pill = ap ? pillForAccountProject(ap) : undefined;
-      if (pill) out.set(item.airtable_id, pill);
+      if (pill) out.set(`i::${item.airtable_id}`, pill);
+    }
+    for (const e of dayCalEvents(date)) {
+      const ap = filedProjectForEvent(e, projectIndex);
+      const pill = ap ? pillForAccountProject(ap) : undefined;
+      if (pill) out.set(`e::${e.id}`, pill);
     }
     return out;
   }
@@ -3379,8 +2684,8 @@ function LogTimePanel({
   function effectiveItemAssignments(date: string): Record<string, number> {
     const out = { ...itemAssignments };
     const dayAssignments = assignmentsForDay(date);
-    for (const [airtableId, pill] of autoProjectsForDay(date)) {
-      const key = `${date}::i::${airtableId}`;
+    for (const [rowKey, pill] of autoProjectsForDay(date)) {
+      const key = `${date}::${rowKey}`;
       if (key in itemAssignments) continue;
       const target = dayAssignments.find((a) => a.project === pill.id);
       if (target) out[key] = target.id;
@@ -3401,6 +2706,48 @@ function LogTimePanel({
       return next;
     });
   }
+
+  /**
+   * Add a calendar item to a Log Time day (right-click or drag from the grid). A meeting is pinned
+   * as itself; a work_tracking block is pinned as its action item. Never twice on one day.
+   */
+  function addCalendarItemToDay(eventId: number, targetDate?: string) {
+    const e = weekEvents.find((x) => x.id === eventId) ?? events.find((x) => x.id === eventId);
+    if (!e) return;
+    const date = localDate(e.start_datetime);
+    if (targetDate && targetDate !== date) {
+      reportLogTimeError("A calendar item can only be added to the day it is on.");
+      return;
+    }
+    if (!days.includes(date)) { reportLogTimeError("That day is not shown in Log Time."); return; }
+    const isBlock = e.calendar_id === "work_tracking" && !!e.agentpm_airtable_id;
+    const rowKey = isBlock ? `${date}::i::${e.agentpm_airtable_id}` : `${date}::e::${e.id}`;
+    const already = isBlock
+      ? dayActionItems(date).some((i) => i.airtable_id === e.agentpm_airtable_id)
+      : dayCalEvents(date).some((x) => x.id === e.id);
+    if (already && !removedRows.has(rowKey)) return;       // already on this day: nothing to add
+    if (isBlock) handlePinItem(date, e.agentpm_airtable_id);
+    else setPinnedEvents((prev) => {
+      const existing = prev[date] ?? [];
+      if (existing.includes(String(e.id))) return prev;
+      const next = { ...prev, [date]: [...existing, String(e.id)] };
+      lsSet("pinnedEvents", next);
+      return next;
+    });
+    if (removedRows.has(rowKey)) {
+      setRemovedRows((prev) => { const next = new Set(prev); next.delete(rowKey); lsSet("removedRows", [...next]); return next; });
+    }
+  }
+  const addCalendarItemRef = useRef(addCalendarItemToDay);
+  addCalendarItemRef.current = addCalendarItemToDay;
+  useEffect(() => {
+    function onAdd(ev: Event) {
+      const d = (ev as CustomEvent<{ eventId: number; date?: string }>).detail;
+      if (d && typeof d.eventId === "number") addCalendarItemRef.current(d.eventId, d.date);
+    }
+    window.addEventListener(ADD_TO_LOG_TIME_EVENT, onAdd);
+    return () => window.removeEventListener(ADD_TO_LOG_TIME_EVENT, onAdd);
+  }, []);
 
   function handleAssignItem(itemKey: string, assignmentId: number | null) {
     setItemAssignments((prev) => {
@@ -3548,6 +2895,11 @@ function LogTimePanel({
         lsSet("loggedDays", [...next]);
         return next;
       });
+      // The week's groups are logged, so their rows are too.
+      for (const entry of data.written ?? data.entries) {
+        const a = assignmentsForDay(entry.date).find((x) => x.project_sf_id === entry.project_sf_id);
+        if (a) setItemsLogged(itemKeysForGroup(entry.date, a), true);
+      }
       setWeekLogState("done");
       setTimeout(() => setWeekLogState("idle"), 3000);
     } catch {
@@ -3663,6 +3015,7 @@ function LogTimePanel({
             loggedDays={loggedDays}
             manuallyLogged={manuallyLoggedDays.has(date)}
             salesforceConnected={salesforceConnected}
+            onSetItemsLogged={setItemsLogged}
             onSetGroupLogged={(k, logged) => setLoggedDays((prev) => {
               const next = new Set(prev);
               if (logged) next.add(k); else next.delete(k);
@@ -3793,20 +3146,20 @@ export default function CalendarPage() {
     newEnd: string;
     revert: () => void;
   } | null>(null);
-  const allAccountsRef = useRef<{ id: number; name: string }[]>([]);
+  const allAccountsRef = useRef<AccountOption[]>([]);
   // accounts.Account ids by lowercased name, for /accounts/:id links. allAccountsRef mixes
   // AirtableAccount and Account ids, so it can't build those links.
-  const [appAccountIds, setAppAccountIds] = useState<Map<string, number>>(() => new Map());
+  // The same list, as a directory keyed by Airtable record id and by (unique) name: the one way
+  // an airtable-sourced picker entry is turned into the Django id contacts/artifacts need.
+  const [accountDirectory, setAccountDirectory] = useState<AccountDirectory>(() => emptyAccountDirectory());
   useEffect(() => {
     accountsApi.listAccounts({ page_size: "500" })
-      .then(({ data }) => setAppAccountIds(new Map(
-        (data.results as { id: number; company_name: string }[]).map((a) => [a.company_name.trim().toLowerCase(), a.id]),
-      )))
+      .then(({ data }) => setAccountDirectory(buildAccountDirectory(data.results as DjangoAccountRow[])))
       .catch(() => { /* links fall back to plain text */ });
   }, []);
   const resolveAccountId = useCallback(
-    (name: string) => appAccountIds.get(name.trim().toLowerCase()) ?? null,
-    [appAccountIds],
+    (name: string) => accountDirectory.byName.get(name.trim().toLowerCase()) ?? null,
+    [accountDirectory],
   );
   const [selectedAccountName, setSelectedAccountName] = useState<string | null>(null);
   const [logTimeModeAccount, setLogTimeModeAccount] = useState<string | null>(null);
@@ -3838,7 +3191,7 @@ export default function CalendarPage() {
   // and deliberately not persisted, so a link never reaches other weeks by surprise.
   const [updateHistorical, setUpdateHistorical] = useState(false);
   const [updateSubsequent, setUpdateSubsequent] = useState(false);
-  const linkEventToAccountRef = useRef<(accountId: number, accountName: string, eventUid: string) => void>(() => {});
+  const linkEventToAccountRef = useRef<(accountId: number, accountName: string, eventUid: string, source?: AccountSource) => void>(() => {});
   const pageRef = useRef<HTMLDivElement>(null);
   const eventsRef = useRef<CalendarEvent[]>([]);
   // Set to true during optimistic drag/resize updates so fetchEvents doesn't clobber them
@@ -3888,11 +3241,11 @@ export default function CalendarPage() {
     // truncating this list, which fed the Create Event modal's account picker.
     Promise.all([airtableApi.listAccounts({ page_size: "500" }), accountsApi.listAccounts({ page_size: "500" })])
       .then(([atRes, appRes]) => {
-        const atAccounts = (atRes.data.results as AirtableAccount[]).map((a) => ({ id: a.id, name: a.name }));
+        const atAccounts = (atRes.data.results as AirtableAccount[]).map(airtableAccountOption);
         const atNames = new Set(atAccounts.map((a) => a.name?.toLowerCase()));
         const appOnly = (appRes.data.results as { id: number; company_name: string }[])
           .filter((a) => !atNames.has(a.company_name?.toLowerCase()))
-          .map((a) => ({ id: a.id, name: a.company_name }));
+          .map(appAccountOption);
         allAccountsRef.current = [...atAccounts, ...appOnly].sort((a, b) => a.name.localeCompare(b.name));
       })
       .catch(() => {});
@@ -3918,13 +3271,14 @@ export default function CalendarPage() {
 
 
   const [loggedDates, setLoggedDates] = useState<Set<string>>(() => readLoggedDates());
+  const [loggedItemKeys, setLoggedItemKeys] = useState<Set<string>>(() => readLoggedItems());
 
   // Sync scheduled items + active timers from localStorage (updated by ActionItemsPage)
   useEffect(() => {
     function onStorage(e: StorageEvent) {
       if (e.key === SCHEDULED_ITEMS_KEY) setScheduledItems(readScheduledItems());
       if (e.key === SCHEDULED_REMINDERS_KEY) setScheduledReminders(readScheduledReminders());
-      if (e.key === LOGGED_DATES_EVENT) setLoggedDates(readLoggedDates());
+      if (e.key === LOGGED_DATES_EVENT) { setLoggedDates(readLoggedDates()); setLoggedItemKeys(readLoggedItems()); }
     }
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -4143,7 +3497,7 @@ export default function CalendarPage() {
       const match = allAccountsRef.current.find(
         (a) => a.name.toLowerCase() === accountName.toLowerCase()
       );
-      if (match) linkEventToAccountRef.current(match.id, match.name, String(created.id));
+      if (match) linkEventToAccountRef.current(match.id, match.name, String(created.id), match.source);
     }
 
     await refetchVisibleRange();
@@ -4344,7 +3698,9 @@ export default function CalendarPage() {
     []
   );
 
-  const linkEventToAccount = useCallback(async (accountId: number, accountName: string, eventUid?: string) => {
+  // `source` says which id space `accountId` is in. The server reads `account_id` as an
+  // AirtableAccount pk, so the id is sent only for "airtable"; otherwise the name alone goes out.
+  const linkEventToAccount = useCallback(async (accountId: number, accountName: string, eventUid?: string, source?: AccountSource) => {
     const uid = eventUid
       ?? (selectedEvent?.google_event_id || (selectedEvent?.id ? String(selectedEvent.id) : undefined));
     if (!uid) return;
@@ -4368,7 +3724,7 @@ export default function CalendarPage() {
     setTimeout(() => setLastLinkedEventName(null), 2500);
     try {
       const { data: linked } = await airtableApi.categorizeEvent({
-        event_uid: uid, account_id: accountId, account_name: accountName,
+        event_uid: uid, ...categorizeAccountPayload({ id: accountId, name: accountName, source }),
         update_subsequent: updateSubsequent, update_historical: updateHistorical,
       });
       const series = linked.series_updated;
@@ -4405,8 +3761,8 @@ export default function CalendarPage() {
 
   // Keep ref in sync so eventDidMount closures never stale
   useEffect(() => {
-    linkEventToAccountRef.current = (accountId, accountName, eventUid) =>
-      void linkEventToAccount(accountId, accountName, eventUid);
+    linkEventToAccountRef.current = (accountId, accountName, eventUid, source) =>
+      void linkEventToAccount(accountId, accountName, eventUid, source);
   }, [linkEventToAccount]);
 
   /**
@@ -4579,11 +3935,11 @@ export default function CalendarPage() {
     if (allAccountsRef.current.length === 0) {
       Promise.all([airtableApi.listAccounts({ page_size: "500" }), accountsApi.listAccounts({ page_size: "500" })])
         .then(([atRes, appRes]) => {
-          const atAccounts = (atRes.data.results as AirtableAccount[]).map((a) => ({ id: a.id, name: a.name }));
+          const atAccounts = (atRes.data.results as AirtableAccount[]).map(airtableAccountOption);
           const atNames = new Set(atAccounts.map((a) => a.name?.toLowerCase()));
           const appOnly = (appRes.data.results as { id: number; company_name: string }[])
             .filter((a) => !atNames.has(a.company_name?.toLowerCase()))
-            .map((a) => ({ id: a.id, name: a.company_name }));
+            .map(appAccountOption);
           allAccountsRef.current = [...atAccounts, ...appOnly].sort((a, b) => a.name.localeCompare(b.name));
         })
         .catch(() => {});
@@ -4635,8 +3991,7 @@ export default function CalendarPage() {
           task_details: assembledDescription,
           status: "Open",
           priority: "Medium",
-          account: draft.selectedAccount?.id ?? null,
-          account_name: draft.selectedAccount?.name ?? null,
+          ...actionItemAccountPayload(draft.selectedAccount),
           estimated_time: Math.round((new Date(draft.end).getTime() - new Date(draft.start).getTime()) / 60000),
         });
         const scheduled = await persistScheduledActionItem({
@@ -4686,7 +4041,7 @@ export default function CalendarPage() {
             // Link by google_event_id if available; also by numeric id as fallback
             // for events that haven't synced to Google yet
             const uid = created.data.google_event_id || String(created.data.id);
-            void linkEventToAccount(draft.selectedAccount.id, draft.selectedAccount.name, uid);
+            void linkEventToAccount(draft.selectedAccount.id, draft.selectedAccount.name, uid, draft.selectedAccount.source);
           }
           if (draft.notificationMinutes != null) {
             const dueAt = addMsToLocalISO(occ.start, -draft.notificationMinutes * 60 * 1000);
@@ -5362,27 +4717,32 @@ export default function CalendarPage() {
       void persistScheduledActionItemRef.current({ airtableId, task, accountName, start, end });
     }
 
-    // Attach to the timegrid body so drops anywhere on the grid are captured
+    // Attach to the timegrid body so drops anywhere on the grid are captured.
+    // `attachedBody` is what cleanup detaches, whichever path attached it: the retry below used
+    // to attach AFTER the effect had returned a cleanup that only cancelled the frame, so the
+    // listener survived the next re-run and a second one was added to the same node — one drop
+    // then scheduled the action item twice.
+    let attachedBody: HTMLElement | null = null;
     function attach() {
       const body = wrap!.querySelector<HTMLElement>(".fc-timegrid-body");
       if (!body) return false;
       body.addEventListener("dragover", onDragOver);
       body.addEventListener("dragleave", onDragLeave);
       body.addEventListener("drop", onDrop);
+      attachedBody = body;
       return true;
     }
 
     // FC renders the grid async; retry until it's in the DOM
-    if (!attach()) {
-      const raf = requestAnimationFrame(() => attach());
-      return () => cancelAnimationFrame(raf);
-    }
+    let raf = 0;
+    if (!attach()) raf = requestAnimationFrame(() => attach());
     return () => {
-      const body = wrap.querySelector<HTMLElement>(".fc-timegrid-body");
-      if (!body) return;
-      body.removeEventListener("dragover", onDragOver);
-      body.removeEventListener("dragleave", onDragLeave);
-      body.removeEventListener("drop", onDrop);
+      cancelAnimationFrame(raf);
+      if (!attachedBody) return;
+      attachedBody.removeEventListener("dragover", onDragOver);
+      attachedBody.removeEventListener("dragleave", onDragLeave);
+      attachedBody.removeEventListener("drop", onDrop);
+      attachedBody = null;
     };
   // Re-attach when the view changes (month ↔ week ↔ day switches rebuild the DOM)
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5533,8 +4893,12 @@ export default function CalendarPage() {
       ? [...scheduledCalEvents, ...activeTimerCalEvents]
       : [];
     const extraFiltered = contentView === "accounts"
-      ? accountMeetingEvents.filter((e) =>
-          selectedAccountName === null || e.owner_username === selectedAccountName
+      ? dedupeAccountMeetings(
+          accountMeetingEvents.filter((e) =>
+            selectedAccountName === null || e.owner_username === selectedAccountName
+          ),
+          events,
+          base
         )
       : [];
     // Compared people's busy time is meeting-like: shown in All / Meetings / Accounts, hidden
@@ -5761,7 +5125,7 @@ export default function CalendarPage() {
               ?? eventAccountLinks.get(String(selectedEvent.id))
               ?? null
             }
-            onDropAccount={(accountId, accountName) => void linkEventToAccount(accountId, accountName)}
+            onDropAccount={(accountId, accountName, source) => void linkEventToAccount(accountId, accountName, undefined, source)}
             onUnlink={() => selectedEvent.google_event_id && void unlinkEvent(selectedEvent.google_event_id)}
             editRequestId={eventEditRequestId}
             onUpdateEvent={isCommentableEvent(selectedEvent) ? (patch) => saveEventDetails(selectedEvent, patch) : undefined}
@@ -5846,7 +5210,7 @@ export default function CalendarPage() {
         {gridModalItem && (
           <ActionItemModal
             item={gridModalItem}
-            accountId={allAccountsRef.current.find((a) => a.name === gridModalItem.account_name)?.id}
+            accountId={resolveAccountId(gridModalItem.account_name ?? "") ?? undefined}
             teamMembers={teamMembers}
             onClose={() => setGridModalItem(null)}
             onUpdated={(updated: AirtableActionItem) => {
@@ -5882,6 +5246,7 @@ export default function CalendarPage() {
           saving={newEventSaving}
           zoomConnected={zoomConnected}
           allAccountsRef={allAccountsRef}
+          accountDirectory={accountDirectory}
         />
       )}
 
@@ -5963,6 +5328,17 @@ export default function CalendarPage() {
                   openComments({ resourceType: "calendar_event", resourceId: rid, resourceLabel: rlabel, x: cx, y: cy });
                 });
               })}
+
+              {logTimeModeAccount && (isMeeting || ctxMenu.type === "db-work") && menuBtn(
+                "Add to Log Time day", "⏱",
+                () => {
+                  const ev0 = ctxMenu.event as CalendarEvent;
+                  const row = eventsRef.current.find((x) =>
+                    x.google_event_id === ev0.google_event_id || String(x.id) === ctxMenu.airtableId);
+                  setCtxMenu(null);
+                  if (row) window.dispatchEvent(new CustomEvent(ADD_TO_LOG_TIME_EVENT, { detail: { eventId: row.id } }));
+                },
+              )}
 
               {/* 1b-ii. Attendance — the same toggle the meeting panel offers, so the
                    status can be set without opening the panel first. Meetings only:
@@ -6110,7 +5486,11 @@ export default function CalendarPage() {
                     type: isMeeting ? "action-item" : "meeting",
                     category: ev.event_category ?? "meeting",
                     accountQuery: accountName ?? "",
-                    selectedAccount: linkedAcct ? { id: linkedAcct.accountId, name: linkedAcct.accountName } : null,
+                    // Re-use the picker entry (it knows its id space); a bare `{id, name}` has no source.
+                    selectedAccount: linkedAcct
+                      ? (allAccountsRef.current.find((a) => a.name.toLowerCase() === linkedAcct.accountName.toLowerCase())
+                        ?? { id: linkedAcct.accountId, name: linkedAcct.accountName })
+                      : null,
                     description: ev.description ?? "",
                     videoConference: ev.meet_link ? (ev.meet_link.includes("meet.google.com") ? "meet" : "zoom") : "none",
                     videoConferenceUrl: ev.meet_link && !ev.meet_link.includes("meet.google.com") ? ev.meet_link : "",
@@ -6348,6 +5728,9 @@ export default function CalendarPage() {
             weekends={showWeekends}
             plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
             initialView="timeGridWeek"
+            // Events that share a time sit side by side instead of stacking, so a later event
+            // (e.g. a greyed did-not-attend one) can never cover another's title or account.
+            slotEventOverlap={false}
             customButtons={{
               toggleWeekends: {
                 text: showWeekends ? "Hide weekends" : "Show weekends",
@@ -6397,6 +5780,16 @@ export default function CalendarPage() {
                   textColor: readableTextColor("#d1d5db"),
                 };
               }
+              // An item Log Time has logged (its own group was logged) is faded on its own, whatever
+              // the rest of the day looks like. Keys use the LOCAL day, as the panel does.
+              const loggedDay = localDateKey(new Date(e.start_datetime));
+              if (
+                loggedItemKeys.has(`${loggedDay}::e::${e.id}`)
+                || (e.agentpm_airtable_id && loggedItemKeys.has(`${loggedDay}::i::${e.agentpm_airtable_id}`))
+              ) {
+                const faded = fadeColor(base.backgroundColor as string);
+                return { ...base, backgroundColor: faded, borderColor: faded };
+              }
               const date = e.start_datetime.slice(0, 10);
               const linkedAcctName =
                 (e.google_event_id ? eventAccountLinks.get(e.google_event_id) : undefined)?.accountName
@@ -6414,6 +5807,8 @@ export default function CalendarPage() {
               // CalendarEvent fields off it threw and took the whole grid down.
               if (isFreeSlotBand(arg.event.extendedProps)) return true;
               const e = arg.event.extendedProps as CalendarEvent;
+              // FullCalendar strips `id`, so resolve the database row for the sensitive-text lookup.
+              const rowIdFor = (x: CalendarEvent) => (x.google_event_id ? eventsRef.current.find((r) => r.google_event_id === x.google_event_id)?.id : x.id);
               const isWorkSession = e.calendar_id === "work_tracking";
               const rsvp = isWorkSession ? null : getRsvp(e, userEmail);
               const declined = rsvp === "declined";
@@ -6435,7 +5830,7 @@ export default function CalendarPage() {
                     <div className="flex items-center gap-0.5 min-w-0">
                       {rsvp && !absent && <RsvpDot rsvp={rsvp} />}
                       <span className={["text-[9px] font-semibold leading-none truncate min-w-0", declined ? "line-through opacity-50" : "", absent ? "italic" : ""].join(" ")}>
-                        {arg.event.title}
+                        <SensitiveText resourceType="calendar_event" resourceId={rowIdFor(e)} field="title" text={arg.event.title} />
                       </span>
                     </div>
                     {(arg.timeText || linkedAcct) && (
@@ -6453,7 +5848,7 @@ export default function CalendarPage() {
                     {rsvp && !absent && <RsvpDot rsvp={rsvp} />}
                     <div className="flex flex-col min-w-0 flex-1">
                       <span className={["text-[11px] font-medium leading-tight truncate", declined ? "line-through opacity-50" : "", absent ? "italic" : ""].join(" ")}>
-                        {arg.event.title}
+                        <SensitiveText resourceType="calendar_event" resourceId={rowIdFor(e)} field="title" text={arg.event.title} />
                       </span>
                       {arg.timeText && (
                         <span className={["text-[10px] leading-tight truncate opacity-80", declined ? "line-through opacity-40" : "", absent ? "italic" : ""].join(" ")}>
@@ -6500,13 +5895,15 @@ export default function CalendarPage() {
                 el.style.outline = "";
                 const accountId = Number((window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY]);
                 const accountName = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`] || "";
+                const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
                 // Only handle account-card drops; let FC handle its own event-drag drops
                 if (!accountId) return;
                 e.preventDefault();
                 e.stopPropagation();
                 delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
                 delete (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_name`];
-                linkEventToAccountRef.current(accountId, accountName, uid);
+                delete (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`];
+                linkEventToAccountRef.current(accountId, accountName, uid, dragSource);
               });
               // Right-click context menu — all events
               el.addEventListener("contextmenu", (e) => {
@@ -6545,7 +5942,17 @@ export default function CalendarPage() {
               const ms = getMsFromY(wrap, (info.jsEvent as MouseEvent).clientY);
               if (ms !== null) dragInfoRef.current = { startMs: Math.round(ms / (15 * 60000)) * 15 * 60000 };
             }}
-            eventDragStop={() => { fcDragActiveRef.current = false; dragInfoRef.current = null; setHoverTooltip(null); }}
+            eventDragStop={(info) => {
+              fcDragActiveRef.current = false; dragInfoRef.current = null; setHoverTooltip(null);
+              // Dropped onto a Log Time day column below the grid: add it there.
+              if (logTimeModeAccount) {
+                const je = info.jsEvent as MouseEvent;
+                const el = typeof je?.clientX === "number" ? document.elementFromPoint(je.clientX, je.clientY) : null;
+                const dayEl = el?.closest?.("[data-logtime-day]") as HTMLElement | null;
+                const row = eventsRef.current.find((x) => x.google_event_id === info.event.extendedProps?.google_event_id || String(x.id) === info.event.id);
+                if (dayEl && row) window.dispatchEvent(new CustomEvent(ADD_TO_LOG_TIME_EVENT, { detail: { eventId: row.id, date: dayEl.dataset.logtimeDay } }));
+              }
+            }}
             eventResizeStart={(info) => {
               fcDragActiveRef.current = true;
               const wrap = calendarWrapRef.current;
@@ -6644,10 +6051,13 @@ export default function CalendarPage() {
             {calendarExpanded ? "↑" : "↓"}
           </button>
         </div>
-        {/* Pinned Claude skills: a white-button row under the calendar, scrolling sideways when it overflows */}
-        <div className="mt-3" data-testid="calendar-skills-row">
-          <PinnedSkillsSection page="calendar" variant="row" chipBackground="#fff" />
-        </div>
+        {/* Pinned Claude skills: a white-button row under the calendar, scrolling sideways when it overflows.
+            Hidden while Log Time is on: that panel takes over the space under the calendar. */}
+        {!logTimeModeAccount && (
+          <div className="mt-3" data-testid="calendar-skills-row">
+            <PinnedSkillsSection page="calendar" variant="row" chipBackground="#fff" />
+          </div>
+        )}
         </div>{/* end outer relative wrapper */}
 
         {/* Log Time panel — appears below calendar when mode is active */}

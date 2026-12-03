@@ -62,8 +62,9 @@ export interface NewEventDraft {
   /** category within calendar-event types */
   category: EventCategory;
   accountQuery: string;
-  selectedAccount: { id: number; name: string } | null;
-  accountResults: { id: number; name: string }[];
+  /** `source` says which id space `id` is in (see lib/accountIds.ts); omitted = unknown, no id is sent. */
+  selectedAccount: { id: number; name: string; source?: "airtable" | "app"; airtableRecordId?: string } | null;
+  accountResults: { id: number; name: string; source?: "airtable" | "app" }[];
   /** selected guests for the event */
   guests: GuestEntry[];
   /** freeform description typed by the user */

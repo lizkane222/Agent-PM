@@ -1,12 +1,10 @@
 /**
- * AgentFeed — real-time list of agent actions powered by Twilio Sync.
+ * AgentFeed — real-time list of agent actions over the app's own WebSocket.
  *
- * Subscribes to the Sync list named "agent-feed" and re-renders whenever
- * a new item is appended by the backend.
+ * Shows only the signed-in user's events, pushed by the backend.
  */
 
-import { useSyncList } from "../lib/sync";
-import type { AgentActivityEvent } from "../types";
+import { useActivityFeed } from "../lib/activityFeed";
 
 // Color scheme keyed on the verb prefix extracted from the title
 const VERB_COLORS: Record<string, string> = {
@@ -70,7 +68,7 @@ function formatRelativeTime(iso: string): string {
 }
 
 export default function AgentFeed() {
-  const { items, isLoading, error } = useSyncList<AgentActivityEvent>("agent-feed", 50);
+  const { items, isLoading, error } = useActivityFeed(50);
 
   if (isLoading) {
     return (

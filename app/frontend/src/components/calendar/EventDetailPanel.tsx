@@ -3,6 +3,7 @@ import { useStatusLabels } from "../../hooks/useStatusLabels";
 import { useActionItemFieldOptions } from "../../hooks/useActionItemFieldOptions";
 import DOMPurify from "dompurify";
 import { schedulerApi } from "../../lib/api";
+import { actionItemAccountPayload, type AccountSource } from "../../lib/accountIds";
 import { toLocalISO } from "twilio-agent-pm-shared";
 import type { CalendarEvent, AirtableActionItem } from "../../types";
 import type { EventCategory } from "../../types/calendar";
@@ -20,6 +21,7 @@ import {
 import type { CalCreateForm } from "./calendarHelpers";
 import { DEFAULT_CATEGORY_COLORS, borderFor, readableTextColor } from "../../lib/eventColors";
 import { toLocalDatetimeValue } from "../../lib/datetimeLocal";
+import SensitiveText from "../shared/SensitiveText";
 
 // Labels and icons only — the active pill takes the user's chosen color for that
 // event type (lib/eventColors.ts) so it matches the event on the calendar.
@@ -53,7 +55,7 @@ export interface EventDetailPanelProps {
   onClose: () => void;
   onCollapse: () => void;
   linkedAccount?: { accountName: string; accountId: number } | null;
-  onDropAccount?: (accountId: number, accountName: string) => void;
+  onDropAccount?: (accountId: number, accountName: string, source?: AccountSource) => void;
   onUnlink?: () => void;
   onRemove?: () => void;
   onDelete?: () => void;
@@ -248,7 +250,7 @@ export default function EventDetailPanel({ event, onClose, onCollapse, linkedAcc
   }, [event.google_event_id, event.start_datetime, event.title]);
   const cleanDescription = event.description
     ? DOMPurify.sanitize(event.description, {
-        ADD_ATTR: ["target"],
+        ADD_ATTR: ["target"], FORBID_TAGS: ["style", "form"],
         FORCE_BODY: true,
       })
     : "";
@@ -288,9 +290,10 @@ export default function EventDetailPanel({ event, onClose, onCollapse, linkedAcc
         if (accountId) {
           delete (window as unknown as Record<string, string>)[CALENDAR_DRAG_ACCOUNT_KEY];
           if (isScheduledActionItem && onUpdateActionItem) {
-            onUpdateActionItem({ account: accountId, account_name: accountName });
+            const dragSource = (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined;
+            onUpdateActionItem(actionItemAccountPayload({ id: accountId, name: accountName, source: dragSource }));
           } else if (onDropAccount) {
-            onDropAccount(accountId, accountName);
+            onDropAccount(accountId, accountName, (window as unknown as Record<string, string>)[`${CALENDAR_DRAG_ACCOUNT_KEY}_source`] as AccountSource | undefined);
           }
         }
       }}
@@ -301,7 +304,7 @@ export default function EventDetailPanel({ event, onClose, onCollapse, linkedAcc
         style={{ backgroundColor: headerColor }}
       >
         <div className="flex flex-col gap-0.5 pr-2 flex-1 min-w-0">
-          <h3 className="text-sm font-semibold text-white break-words">{event.title}</h3>
+          <h3 className="text-sm font-semibold text-white break-words"><SensitiveText resourceType="calendar_event" resourceId={event.id} field="title" text={event.title} /></h3>
           {isWorkSession && (
             <span className="text-[10px] font-medium text-white/80 uppercase tracking-wide">Work Session · Local only</span>
           )}
@@ -632,7 +635,9 @@ export default function EventDetailPanel({ event, onClose, onCollapse, linkedAcc
           {descriptionWithLinks && (
             <div>
               <p className="text-sm text-[var(--twilio-gray-60)] uppercase tracking-wide mb-1">Description</p>
-              <div className="rich-text text-[var(--twilio-gray-80)] text-sm [&_a]:text-indigo-600 [&_a]:underline [&_a]:break-all hover:[&_a]:text-indigo-800" dangerouslySetInnerHTML={{ __html: descriptionWithLinks }} />
+              <SensitiveText resourceType="calendar_event" resourceId={event.id} field="description" html={event.description ?? ""} as="div"
+                sanitizer={() => descriptionWithLinks}
+                className="rich-text text-[var(--twilio-gray-80)] text-sm [&_a]:text-indigo-600 [&_a]:underline [&_a]:break-all hover:[&_a]:text-indigo-800" />
             </div>
           )}
           {!isWorkSession && event.attendees.length > 0 && (

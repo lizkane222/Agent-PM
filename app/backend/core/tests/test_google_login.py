@@ -63,7 +63,7 @@ class StartTests(_Base):
 
     def test_state_is_kept_in_an_httponly_cookie(self):
         r, q = self.begin()
-        cookie = r.cookies[google_login.COOKIE]
+        cookie = r.cookies[google_login._state_cookie(q["state"][0])]
         self.assertTrue(cookie["httponly"])
         self.assertNotIn(q["state"][0], "")  # sanity: a non-empty state exists
         self.assertTrue(cookie.value)
@@ -79,21 +79,29 @@ class StartTests(_Base):
 
 
 class CallbackTests(_Base):
-    def test_a_verified_company_account_gets_tokens_in_the_fragment(self):
+    def test_a_verified_company_account_gets_a_refresh_cookie_and_no_token_in_the_url(self):
         r, _ = self.finish()
         self.assertEqual(r.status_code, 302)
-        loc = urlparse(r["Location"])
-        self.assertEqual(f"{loc.scheme}://{loc.netloc}{loc.path}", "http://front/auth/callback")
-        frag = parse_qs(loc.fragment)
-        self.assertTrue(frag["access"][0] and frag["refresh"][0])
-        self.assertEqual(loc.query, "", "tokens must never be in the query string")
+        self.assertEqual(r["Location"], "http://front/auth/callback")
+        self.assertNotIn("access", r["Location"])
+        self.assertNotIn("refresh", r["Location"])
+        c = r.cookies["agentpm_refresh"]
+        self.assertTrue(c.value)
+        self.assertTrue(c["httponly"])
+        self.assertEqual(c["samesite"], "Lax")
+        self.assertEqual(c["path"], "/api/v1/auth/")
+        # The cookie alone (plus the CSRF header) mints an access token that works.
         me = APIClient()
-        me.credentials(HTTP_AUTHORIZATION="Bearer " + frag["access"][0])
-        self.assertEqual(me.get("/api/v1/team/profiles/me/").status_code, 200)
+        me.cookies["agentpm_refresh"] = c.value
+        got = me.post("/api/v1/auth/token/refresh/", {}, format="json", HTTP_X_REQUESTED_WITH="AgentPM")
+        self.assertEqual(got.status_code, 200)
+        api = APIClient()
+        api.credentials(HTTP_AUTHORIZATION="Bearer " + got.json()["access"])
+        self.assertEqual(api.get("/api/v1/team/profiles/me/").status_code, 200)
 
     def test_the_email_match_ignores_case(self):
         r, _ = self.finish({**GOOD, "email": "LIZ@TWILIO.COM"})
-        self.assertIn("/auth/callback#", r["Location"])
+        self.assertEqual(r["Location"], "http://front/auth/callback")
 
     def test_a_state_that_does_not_match_is_refused(self):
         r, v = self.finish(state="forged")
@@ -140,7 +148,7 @@ class CallbackTests(_Base):
     @override_settings(GOOGLE_LOGIN_AUTO_CREATE=True)
     def test_auto_create_makes_a_user_with_no_usable_password(self):
         r, _ = self.finish({**GOOD, "email": "new@twilio.com"})
-        self.assertIn("/auth/callback#", r["Location"])
+        self.assertEqual(r["Location"], "http://front/auth/callback")
         self.assertFalse(User.objects.get(email="new@twilio.com").has_usable_password())
 
     def test_an_inactive_user_cannot_sign_in(self):
@@ -165,7 +173,7 @@ class CallbackTests(_Base):
         r, q = self.begin()
         with patch.object(google_login, "_verified_claims", return_value=GOOD):
             first = self.client.get("/api/v1/auth/google/callback/", {"state": q["state"][0], "code": "c"})
-        self.assertIn("/auth/callback#", first["Location"])
+        self.assertEqual(first["Location"], "http://front/auth/callback")
         again = self.client.get("/api/v1/auth/google/callback/", {"state": q["state"][0], "code": "c"})
         self.assertEqual(self.error_of(again), "session_expired")
 

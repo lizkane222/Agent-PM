@@ -234,6 +234,27 @@ describe("TeamPage", () => {
     );
   });
 
+  it("the Add Team Member form has a time zone field, and the chosen zone is sent when creating", async () => {
+    let body: Record<string, unknown> | null = null;
+    server.use(
+      http.post("/api/v1/team/members/", async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ ...mockTeamMembers[0], id: 99, full_name: "Zed Zone", email: "zed@x.com", timezone: body.timezone }, { status: 201 });
+      }),
+    );
+    await renderPage();
+    await waitFor(() => screen.getByText(mockTeamMembers[0].full_name));
+    fireEvent.click(screen.getByText("+ Add member"));
+    fireEvent.change(screen.getByLabelText("Full name *"), { target: { value: "Zed Zone" } });
+    fireEvent.change(screen.getByLabelText("Email *"), { target: { value: "zed@x.com" } });
+    const tz = within(screen.getByTestId("member-timezone-field")).getByRole("combobox");
+    fireEvent.change(tz, { target: { value: "Chicago" } });
+    fireEvent.keyDown(tz, { key: "Enter" });
+    fireEvent.click(screen.getByText("Add member"));
+    await waitFor(() => expect(body).not.toBeNull());
+    expect(body).toMatchObject({ full_name: "Zed Zone", timezone: "America/Chicago" });
+  });
+
   it("shows the backend validation message instead of crashing when create fails with 400", async () => {
     server.use(
       http.post("/api/v1/team/members/", () =>

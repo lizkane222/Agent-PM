@@ -125,7 +125,7 @@ describe("AccountDetailPage — team layout and selected frames", () => {
       team_members: [{ id: member.id, full_name: member.full_name, title: member.title, email: member.email, avatar_url: "", slack_handle: "" }],
     })));
     await renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "Select for email" }));
+    fireEvent.click(screen.getByRole("button", { name: "Multi-select emails" }));
     const btn = (await screen.findAllByTitle(member.full_name))[0];
     fireEvent.click(btn);
     const frame = btn.closest("[data-team-chip-frame]")!;

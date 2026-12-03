@@ -14,6 +14,7 @@ vi.mock("../../components/pagebuilder/PageBuilder", () => ({ default: () => <div
 vi.mock("../../assets/icons/Conversation.svg?react", () => ({ default: () => <svg /> }));
 
 import ChatPage from "../ChatPage";
+import { storeTokens } from "../../lib/auth";
 
 const session = (messages: AgentSession["messages"]): AgentSession =>
   ({ ...mockAgentSessions[0]!, id: 5, title: "Pricing chat", messages });
@@ -24,7 +25,6 @@ const msg = (id: number, role: "user" | "assistant", content: string, extra = {}
 function serve(sessions: AgentSession[]) {
   server.use(http.get("/api/v1/agents/sessions/", () => HttpResponse.json({ results: sessions, count: sessions.length })));
 }
-const ACCESS_KEY = "agentpm_access";
 const renderPage = () => render(<MemoryRouter><ChatPage /></MemoryRouter>);
 
 function dropData(item: object) {
@@ -37,7 +37,7 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   // The streaming fetch bypasses axios, so it needs a token that has not expired.
   const b64 = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
-  localStorage.setItem(ACCESS_KEY, `${b64({ alg: "none" })}.${b64({ exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`);
+  storeTokens({ access: `${b64({ alg: "none" })}.${b64({ exp: Math.floor(Date.now() / 1000) + 3600 })}.sig` });
 });
 
 describe("ChatPage", () => {

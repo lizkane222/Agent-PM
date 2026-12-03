@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from core.public_url import absolute_url
 from .models import AirtableAccount, AirtableMeeting, AirtableActionItem, ActionItemAttachment, ActionItemDependency, ActionItemStep, CalendarEventAccountLink
 
 
@@ -42,7 +43,7 @@ class ActionItemAttachmentSerializer(serializers.ModelSerializer):
         if obj.file:
             request = self.context.get("request")
             if request:
-                return request.build_absolute_uri(obj.file.url)
+                return absolute_url(request, obj.file.url)
             return obj.file.url
         return obj.url or None
 

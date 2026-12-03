@@ -1,39 +1,44 @@
 """
-Twilio Sync publishing helpers.
+Live activity-feed publishing.
 
 Call publish_activity_event() from anywhere in the backend to:
   1. Save an AgentActivityEvent to the database.
-  2. Append it to the Twilio Sync list "agent-feed-<user_id>" so the
-     frontend receives it in real time.
+  2. Push it to the owner's Channels group ``feed-<user_id>``, which only that user's
+     authenticated ActivityFeedConsumer WebSocket joins.
+
+This replaced a Twilio Sync list. A Sync access token's grant covers the whole Sync
+service (it cannot be scoped to one list), so handing one to a browser let any
+signed-in user read every other user's feed. Nothing here talks to Twilio now.
 """
 
 from __future__ import annotations
 
+import json
 import logging
-import threading
 from typing import Any
 
-from django.conf import settings
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 
 logger = logging.getLogger(__name__)
 
-_sync_client = None
-_sync_client_lock = threading.Lock()
+MAX_TITLE_CHARS = 300
+MAX_DETAIL_CHARS = 2000
+MAX_METADATA_BYTES = 4000
 
 
-def _get_sync_client():
-    global _sync_client
-    if _sync_client is not None:
-        return _sync_client
-    with _sync_client_lock:
-        # Double-checked locking: re-test inside the lock.
-        if _sync_client is not None:
-            return _sync_client
-        if not (settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN):
-            return None
-        from twilio.rest import Client
-        _sync_client = Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
-    return _sync_client
+def feed_group_name(user_id: int) -> str:
+    """The one Channels group a user's feed travels on."""
+    return f"feed-{int(user_id)}"
+
+
+def _bounded_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if len(json.dumps(metadata, default=str)) <= MAX_METADATA_BYTES:
+            return metadata
+    except (TypeError, ValueError):
+        pass
+    return {}
 
 
 def publish_activity_event(
@@ -44,16 +49,15 @@ def publish_activity_event(
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """
-    Persist an AgentActivityEvent and push it to the user's Sync list.
+    Persist an AgentActivityEvent and push it to the owner's live-feed group.
 
-    Safe to call from sync or async context — never raises, only logs on failure.
-    Each user gets their own Sync list: "agent-feed-<user_pk>".
+    The push never raises (only logs); the DB write is unchanged. It needs a thread with no
+    running event loop (every existing caller is synchronous).
     """
     from .models import AgentActivityEvent
 
     metadata = metadata or {}
 
-    # 1. Persist to DB.
     event = AgentActivityEvent.objects.create(
         user=user,
         event_type=event_type,
@@ -62,43 +66,20 @@ def publish_activity_event(
         metadata=metadata,
     )
 
-    # 2. Push to Twilio Sync.
-    client = _get_sync_client()
-    if client is None:
-        logger.debug("Twilio not configured — skipping Sync publish for event %s", event.pk)
-        return
-
-    sync_list_name = f"agent-feed-{user.pk}"
-    payload = {
-        "id": event.pk,
-        "event_type": event_type,
-        "title": title,
-        "detail": detail,
-        "metadata": metadata,
-        "created_at": event.created_at.isoformat(),
-    }
-
-    def _create_item():
-        return client.sync.v1 \
-            .services(settings.TWILIO_SYNC_SERVICE_SID) \
-            .sync_lists(sync_list_name) \
-            .sync_list_items \
-            .create(data=payload)
-
     try:
-        try:
-            item = _create_item()
-        except Exception as exc:
-            # The list is normally created by the browser's Sync client the first time the feed
-            # opens. Until then (or if that connection is blocked) every publish 404s and the
-            # event never reaches the live feed. Create the list and try once more.
-            if getattr(exc, "status", None) != 404:
-                raise
-            client.sync.v1.services(settings.TWILIO_SYNC_SERVICE_SID).sync_lists.create(
-                unique_name=sync_list_name
-            )
-            item = _create_item()
-        AgentActivityEvent.objects.filter(pk=event.pk).update(sync_document_id=item.sid)
-        logger.debug("Published activity event %s to Sync list item %s", event.pk, item.sid)
-    except Exception as exc:
-        logger.warning("Failed to publish event %s to Twilio Sync: %s", event.pk, exc)
+        layer = get_channel_layer()
+        if layer is None:
+            return
+        payload = {
+            "id": event.pk,
+            "event_type": event_type,
+            "title": (title or "")[:MAX_TITLE_CHARS],
+            "detail": (detail or "")[:MAX_DETAIL_CHARS],
+            "metadata": _bounded_metadata(metadata),
+            "created_at": event.created_at.isoformat(),
+        }
+        async_to_sync(layer.group_send)(
+            feed_group_name(user.pk), {"type": "feed.event", "event": payload}
+        )
+    except Exception as exc:  # noqa: BLE001 — a live push must never break the caller
+        logger.warning("Failed to publish activity event %s to the live feed: %s", event.pk, type(exc).__name__)

@@ -54,6 +54,7 @@ IN_MEMORY_LAYERS = {
 
 VOICE_SETTINGS = dict(
     VOICE_RELAY_TOKEN="",
+    VOICE_RELAY_REQUIRE_TOKEN=False,
     VOICE_IDENTITY_MAX_AGE=120,
     VOICE_CONFIRM_TTL_SECONDS=90,
     VOICE_TOOL_TIMEOUT_SECONDS=8,
@@ -74,8 +75,9 @@ class _FakeAgent:
     constructed: list = []
 
     def __init__(self, *, user, state=None, skill_inventory="", client=None, model=None, tz_name="UTC",
-                 active_workflow=None):
+                 active_workflow=None, session_id=None):
         self.user = user
+        self.session_id = session_id
         self.active_workflow = active_workflow
         self.state = state
         self.skill_inventory = skill_inventory
